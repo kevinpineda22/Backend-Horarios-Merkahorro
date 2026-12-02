@@ -1,5 +1,6 @@
 import { createHttpError } from "../../../shared/http/HttpError.js";
 import { normalizeFranja, toEpochDay } from "../domain/dates.js";
+import { UNIT_CAJAS, UNIT_CARNES } from "../domain/units.js";
 
 const TABLE = "merkahorro_siesa.ventas_pdv_resumen_cajeras";
 const QUERY_CANCELED = "57014";
@@ -39,6 +40,21 @@ const REGISTERS_SQL = `
      AND t.caja IS NOT NULL AND btrim(t.caja::text) <> '' AND upper(btrim(t.caja::text)) <> 'SIN_CAJA'
    GROUP BY t.bodega`;
 
+// Meat counter demand (unit CARNES): one row per (fecha, bodega, unidad_negocio, franja) with the invoices that carry
+// a line of that business unit. There is no per-person data, so no productivity rows. Refreshed daily, backfilled
+// from 2025-10-07.
+const MEAT_TABLE = "merkahorro_siesa.ventas_pdv_resumen_negocio_franja";
+const MEAT_HISTORY_SQL = `
+  SELECT fecha::text AS fecha, franja::text AS franja,
+         COALESCE(SUM(facturas), 0) AS facturas,
+         COALESCE(SUM(devoluciones), 0) AS devoluciones,
+         COALESCE(SUM(venta), 0) AS venta
+    FROM ${MEAT_TABLE}
+   WHERE bodega = ANY($1::text[]) AND unidad_negocio = $4::text AND fecha >= $2::date AND fecha <= $3::date
+   GROUP BY fecha, franja
+   ORDER BY fecha, franja`;
+const MEAT_AS_OF_SQL = `SELECT max(fecha)::text AS data_as_of FROM ${MEAT_TABLE} WHERE bodega = ANY($1::text[]) AND unidad_negocio = $3::text AND fecha <= $2::date`;
+
 const invalid = () => createHttpError(502, "Los datos de ventas recibidos no son válidos.", "SALES_DATA_INVALID");
 
 /** Postgres numerics arrive as strings; null/blank/NaN must fail instead of becoming 0. */
@@ -59,13 +75,14 @@ function mapDbError(err) {
 }
 
 /** Runs both statements in one READ ONLY transaction; the client is destroyed on failure. */
-async function readHistory(pool, { bodegas, desde, hasta }) {
+async function readHistory(pool, { bodegas, desde, hasta, businessUnit = null }) {
   let client;
   try {
     client = await pool.connect();
     await client.query("BEGIN READ ONLY");
-    const history = await client.query(HISTORY_SQL, [bodegas, desde, hasta]);
-    const asOf = await client.query(AS_OF_SQL, [bodegas, hasta]);
+    const meat = businessUnit !== null;
+    const history = await client.query(meat ? MEAT_HISTORY_SQL : HISTORY_SQL, meat ? [bodegas, desde, hasta, businessUnit] : [bodegas, desde, hasta]);
+    const asOf = await client.query(meat ? MEAT_AS_OF_SQL : AS_OF_SQL, meat ? [bodegas, hasta, businessUnit] : [bodegas, hasta]);
     await client.query("COMMIT");
     client.release();
     return { rows: history.rows, dataAsOf: asOf.rows[0]?.data_as_of ?? null };
@@ -123,16 +140,22 @@ export function createSalesRepo(pool) {
      * Shapes consumed by the domain:
      *   slots: { [fecha]: { [HH:MM]: { docs, venta } } }   (docs = facturas + devoluciones)
      *   daily: { [fecha]: docs }
-     *   productivityRows: [{ fecha, franja, docs, cajeras }]
+     *   productivityRows: [{ fecha, franja, docs, cajeras }]   (always [] for CARNES: no per-person rows)
      * dataAsOf = latest fecha with data for these bodegas (null when none).
+     * unit CAJAS (default) reads the cashier table; CARNES reads the business-unit table filtered by `businessUnit`.
      */
-    async loadSlotHistory({ bodegas, desde, hasta }) {
+    async loadSlotHistory({ bodegas, desde, hasta, unit = UNIT_CAJAS, businessUnit = null }) {
+      if (unit !== UNIT_CAJAS && unit !== UNIT_CARNES) throw new Error(`Unknown unit: ${unit}`);
+      const meat = unit === UNIT_CARNES;
+      if (meat && !(typeof businessUnit === "string" && businessUnit.trim() !== "")) {
+        throw new Error("businessUnit must be a non-empty string for CARNES");
+      }
       if (!Array.isArray(bodegas) || bodegas.length === 0 || !bodegas.every((b) => typeof b === "string" && b)) {
         throw new Error("bodegas must be a non-empty array of strings");
       }
       if (toEpochDay(desde) > toEpochDay(hasta)) throw new Error("desde must not be after hasta");
 
-      const { rows, dataAsOf } = await readHistory(pool, { bodegas, desde, hasta });
+      const { rows, dataAsOf } = await readHistory(pool, { bodegas, desde, hasta, businessUnit: meat ? businessUnit : null });
 
       const slots = {};
       const daily = {};
@@ -143,12 +166,12 @@ export function createSalesRepo(pool) {
           const franja = normalizeFranja(r.franja);
           const docs = toNumber(r.facturas) + toNumber(r.devoluciones);
           const venta = toNumber(r.venta);
-          const cajeras = toNumber(r.cajeras);
+          const cajeras = meat ? 0 : toNumber(r.cajeras);
           const day = (slots[r.fecha] ??= {});
           if (franja in day) throw new Error("duplicate slot");
           day[franja] = { docs, venta };
           daily[r.fecha] = (daily[r.fecha] ?? 0) + docs;
-          productivityRows.push({ fecha: r.fecha, franja, docs, cajeras });
+          if (!meat) productivityRows.push({ fecha: r.fecha, franja, docs, cajeras });
         }
       } catch (err) {
         throw err.statusCode ? err : invalid();

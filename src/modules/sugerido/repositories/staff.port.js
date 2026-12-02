@@ -17,6 +17,16 @@ const normalizeCargo = (value) => fold(value).replace(/\s*-\s*/g, " - ");
 
 const STOCKER_CARGO = "cajero - surtidor";
 
+// Meat counter cargo: «AUXILIAR DE CÁRNICOS» (Llano also has the unaccented spelling). normalizeCargo folds accents, so one
+// entry covers both. Exact allowlist like the cashiers: a new meat cargo must be added here deliberately.
+export const MEAT_CARGOS = Object.freeze(["auxiliar de carnicos"]);
+
+/** True for the butcher cargos of the allowlist above. */
+export const isMeatCargo = (cargo) => MEAT_CARGOS.includes(normalizeCargo(cargo));
+
+/** Would this directory row be a schedulable butcher? Active, not pre-contractual, and a meat cargo. */
+const isSchedulableButcher = (row) => row?.activo === true && row.precontractual !== true && isMeatCargo(row.cargo);
+
 /** True for the cashier cargos of the allowlist above. */
 export const isCashierCargo = (cargo) => CASHIER_CARGOS.includes(normalizeCargo(cargo));
 
@@ -51,6 +61,37 @@ export function createStaffPort(empleadosService, sedeRepo, loansRepo = null) {
   if (typeof empleadosService?.list !== "function") throw new Error("empleadosService with list() is required");
   if (typeof sedeRepo?.getSede !== "function") throw new Error("sedeRepo with getSede() is required");
 
+  /** Pool of the sede for one rule: `isSchedulable(row)` decides who counts; the loans of the week move people in and out. */
+  async function poolOf(sedeId, weekStart, isSchedulable) {
+    if (typeof sedeId !== "string" || sedeId.trim() === "") throw notMapped();
+    await sedeRepo.getSede(sedeId);
+
+    const loans = loansRepo && weekStart ? await loansRepo.listActiveByWeek(weekStart) : [];
+    const lentOut = new Set(loans.filter((l) => l.homeSedeId === sedeId).map((l) => normalizeCedula(l.cedula)));
+    const lentIn = new Set(loans.filter((l) => l.hostSedeId === sedeId).map((l) => normalizeCedula(l.cedula)));
+
+    const result = await empleadosService.list(SERVICE_ACCESS, { sede: sedeId, precontractuales: true });
+    if (!Array.isArray(result?.data)) throw unavailable();
+
+    const cedulas = new Set();
+    for (const row of result.data) {
+      if (row?.sedeId !== sedeId || !isSchedulable(row)) continue;
+      const cedula = normalizeCedula(row.cedula);
+      if (cedula && !lentOut.has(cedula)) cedulas.add(cedula);
+    }
+
+    if (lentIn.size > 0) {
+      // They belong to another sede in the directory, so the sede-filtered list above does not have them.
+      const everyone = await empleadosService.list(SERVICE_ACCESS, { precontractuales: true });
+      if (!Array.isArray(everyone?.data)) throw unavailable();
+      for (const row of everyone.data) {
+        const cedula = normalizeCedula(row?.cedula);
+        if (cedula && lentIn.has(cedula) && isSchedulable(row)) cedulas.add(cedula);
+      }
+    }
+    return [...cedulas].map((cedula) => ({ cedula }));
+  }
+
   return {
     /** Cedulas of every active cajero-surtidor, of any sede (somebody may have moved since the week being read). */
     async listStockerCedulas() {
@@ -65,33 +106,12 @@ export function createStaffPort(empleadosService, sedeRepo, loansRepo = null) {
      * cashiers by the rules above). Without a week (or without a loans repo) the loans are ignored.
      */
     async getCashierPool(sedeId, weekStart = null) {
-      if (typeof sedeId !== "string" || sedeId.trim() === "") throw notMapped();
-      await sedeRepo.getSede(sedeId);
+      return poolOf(sedeId, weekStart, isSchedulableCashier);
+    },
 
-      const loans = loansRepo && weekStart ? await loansRepo.listActiveByWeek(weekStart) : [];
-      const lentOut = new Set(loans.filter((l) => l.homeSedeId === sedeId).map((l) => normalizeCedula(l.cedula)));
-      const lentIn = new Set(loans.filter((l) => l.hostSedeId === sedeId).map((l) => normalizeCedula(l.cedula)));
-
-      const result = await empleadosService.list(SERVICE_ACCESS, { sede: sedeId, precontractuales: true });
-      if (!Array.isArray(result?.data)) throw unavailable();
-
-      const cedulas = new Set();
-      for (const row of result.data) {
-        if (row?.sedeId !== sedeId || !isSchedulableCashier(row)) continue;
-        const cedula = normalizeCedula(row.cedula);
-        if (cedula && !lentOut.has(cedula)) cedulas.add(cedula);
-      }
-
-      if (lentIn.size > 0) {
-        // They belong to another sede in the directory, so the sede-filtered list above does not have them.
-        const everyone = await empleadosService.list(SERVICE_ACCESS, { precontractuales: true });
-        if (!Array.isArray(everyone?.data)) throw unavailable();
-        for (const row of everyone.data) {
-          const cedula = normalizeCedula(row?.cedula);
-          if (cedula && lentIn.has(cedula) && isSchedulableCashier(row)) cedulas.add(cedula);
-        }
-      }
-      return [...cedulas].map((cedula) => ({ cedula }));
+    /** Same as getCashierPool for the meat counter: active employees of the sede with a meat cargo, loan-aware. */
+    async getMeatPool(sedeId, weekStart = null) {
+      return poolOf(sedeId, weekStart, isSchedulableButcher);
     },
   };
 }

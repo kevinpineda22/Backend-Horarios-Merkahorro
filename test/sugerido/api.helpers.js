@@ -9,6 +9,7 @@ export const SETTINGS = {
   maxWorkingDaysPerWeek: 6, minCashiers: 1, staleAfterDays: 1, blockingAbsenceTypes: [...ABSENCE_TYPES],
   updatedBy: "u-admin", updatedAt: "2026-10-28T00:00:00Z",
 };
+export const MEAT_POOL = ["2002001", "2002002", "2002003", "2002004"];
 export const POOL = ["1001001", "1001002", "1001003", "1001004", "1001005"];
 export const SLOTS_PER_OPEN_DAY = 49; // 08:00..20:00
 
@@ -52,34 +53,35 @@ export function fakeSuggestions(sedes = [
     },
     async saveRun(run) {
       calls.saveRun.push(structuredClone(run));
-      const version = runs.filter((r) => r.sedeId === run.sedeId && r.weekStart === run.weekStart).length + 1;
+      const unit = run.unit ?? "CAJAS";
+      const version = runs.filter((r) => r.sedeId === run.sedeId && r.weekStart === run.weekStart && r.unit === unit).length + 1;
       const id = `run-${runs.length + 1}`;
-      runs.push({ ...structuredClone(run), id, version, createdAt: "2026-11-21T15:00:00Z" });
+      runs.push({ ...structuredClone(run), unit, id, version, createdAt: "2026-11-21T15:00:00Z" });
       return { id, version };
     },
     async getRunById(id) {
       const found = runs.find((r) => r.id === id);
       return found ? structuredClone(found) : null;
     },
-    async getRunByVersion(sedeId, weekStart, version) {
-      const found = runs.find((r) => r.sedeId === sedeId && r.weekStart === weekStart && r.version === version);
+    async getRunByVersion(sedeId, weekStart, version, unit = "CAJAS") {
+      const found = runs.find((r) => r.sedeId === sedeId && r.weekStart === weekStart && r.unit === unit && r.version === version);
       return found ? structuredClone(found) : null;
     },
-    async getLatestRun(sedeId, weekStart) {
-      const found = runs.filter((r) => r.sedeId === sedeId && r.weekStart === weekStart).at(-1);
+    async getLatestRun(sedeId, weekStart, unit = "CAJAS") {
+      const found = runs.filter((r) => r.sedeId === sedeId && r.weekStart === weekStart && r.unit === unit).at(-1);
       return found ? structuredClone(found) : null;
     },
-    async getOverrides(sedeId, { desde, hasta }) {
-      return [...overrides.values()].filter((o) => o.sedeId === sedeId && o.fecha >= desde && o.fecha <= hasta).map(({ sedeId: _s, ...o }) => o);
+    async getOverrides(sedeId, { desde, hasta, unit = "CAJAS" }) {
+      return [...overrides.values()].filter((o) => o.sedeId === sedeId && (o.unit ?? "CAJAS") === unit && o.fecha >= desde && o.fecha <= hasta).map(({ sedeId: _s, unit: _u, ...o }) => o);
     },
-    async applyOverrides({ sedeId, userId, items }) {
+    async applyOverrides({ sedeId, userId, items, unit = "CAJAS" }) {
       calls.applyOverrides.push(structuredClone({ sedeId, userId, items }));
       let upserted = 0, deleted = 0;
       for (const i of items) {
-        const key = `${sedeId}|${i.fecha}|${i.franja}`;
+        const key = unit === "CAJAS" ? `${sedeId}|${i.fecha}|${i.franja}` : `${sedeId}|${unit}|${i.fecha}|${i.franja}`; // CAJAS keys keep their original shape
         if (i.value === null) deleted += overrides.delete(key) ? 1 : 0;
         else {
-          overrides.set(key, { sedeId, fecha: i.fecha, franja: i.franja, headcount: i.value, suggestedAtEdit: i.suggestedAtEdit ?? null, reason: i.reason ?? null, updatedBy: userId, updatedAt: "2026-11-21T15:00:00Z" });
+          overrides.set(key, { sedeId, unit, fecha: i.fecha, franja: i.franja, headcount: i.value, suggestedAtEdit: i.suggestedAtEdit ?? null, reason: i.reason ?? null, updatedBy: userId, updatedAt: "2026-11-21T15:00:00Z" });
           upserted += 1;
         }
       }
@@ -89,9 +91,9 @@ export function fakeSuggestions(sedes = [
 }
 
 /** Full dependency set with spies. `state` fields can be mutated between calls. */
-export function makeDeps({ history = buildHistory(), pool = POOL, absences = { absences: [], warnings: [] }, settings = SETTINGS, sedes, absencesPort, registers = {}, snapshotsRepo = null } = {}) {
-  const state = { history, pool, absences, settings, registers: { ...registers }, now: new Date("2026-11-21T15:00:00Z") };
-  const calls = { sales: [], registers: [], staff: [], absences: [], settings: 0, updateSettings: [] };
+export function makeDeps({ history = buildHistory(), pool = POOL, meatPool = MEAT_POOL, absences = { absences: [], warnings: [] }, settings = SETTINGS, sedes, absencesPort, registers = {}, snapshotsRepo = null } = {}) {
+  const state = { history, pool, meatPool, absences, settings, registers: { ...registers }, now: new Date("2026-11-21T15:00:00Z") };
+  const calls = { sales: [], registers: [], staff: [], meatStaff: [], absences: [], settings: 0, updateSettings: [] };
   const settle = (v) => (v instanceof Error ? Promise.reject(v) : Promise.resolve(v));
   const suggestionsRepo = fakeSuggestions(sedes);
   const deps = {
@@ -110,7 +112,10 @@ export function makeDeps({ history = buildHistory(), pool = POOL, absences = { a
       async loadSlotHistory(args) { calls.sales.push(args); return settle(state.history); },
       async loadRegisterCounts(args) { calls.registers.push(args); return settle(state.registers); },
     },
-    staffPort: { async getCashierPool(sedeId) { calls.staff.push(sedeId); return settle(state.pool.map ? state.pool.map((cedula) => ({ cedula })) : state.pool); } },
+    staffPort: {
+      async getCashierPool(sedeId) { calls.staff.push(sedeId); return settle(state.pool.map ? state.pool.map((cedula) => ({ cedula })) : state.pool); },
+      async getMeatPool(sedeId, weekStart) { calls.meatStaff.push({ sedeId, weekStart }); return settle(state.meatPool.map ? state.meatPool.map((cedula) => ({ cedula })) : state.meatPool); },
+    },
     absencesPort: absencesPort ?? { async getAbsences(args) { calls.absences.push(args); return settle(state.absences); } },
     ...(snapshotsRepo ? { snapshotsRepo } : {}),
     now: () => state.now,

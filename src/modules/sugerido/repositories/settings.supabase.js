@@ -1,4 +1,6 @@
+import { createHttpError } from "../../../shared/http/HttpError.js";
 import { parseNumeric } from "./numeric.js";
+import { normalizeFranja } from "../domain/dates.js";
 
 const TABLE = "sugerido_settings";
 const SETTINGS_ID = 1;
@@ -14,6 +16,16 @@ const COLUMNS = {
   staleAfterDays: "stale_after_days",
   blockingAbsenceTypes: "blocking_absence_types",
 };
+// Meat counter settings (migration 017), exposed as `carnes: { ... }`. key -> [column, kind].
+const CARNES_COLUMNS = {
+  businessUnit: ["carnes_business_unit", "text"],
+  productivity: ["carnes_productivity", "number"],
+  minStaff: ["carnes_min_staff", "number"],
+  openingCrew: ["carnes_opening_crew", "number"],
+  openingStart: ["carnes_opening_start", "time"],
+  closingEnd: ["carnes_closing_end", "time"],
+  demandShiftMinutes: ["carnes_demand_shift_minutes", "number"],
+};
 const NUMERIC_KEYS = Object.keys(COLUMNS).filter((k) => k !== "blockingAbsenceTypes");
 
 function toSettings(row) {
@@ -21,10 +33,22 @@ function toSettings(row) {
   for (const [key, column] of Object.entries(COLUMNS)) {
     out[key] = NUMERIC_KEYS.includes(key) ? parseNumeric(row[column], column) : row[column];
   }
+  // A row without the carnes columns (migration 017 not applied yet) has no `carnes` key: the service falls back to the defaults.
+  const carnes = {};
+  for (const [key, [column, kind]] of Object.entries(CARNES_COLUMNS)) {
+    if (row[column] === undefined) continue;
+    carnes[key] = kind === "number" ? parseNumeric(row[column], column) : kind === "time" ? normalizeFranja(row[column]) : row[column];
+  }
+  if (Object.keys(carnes).length > 0) out.carnes = carnes;
   return { ...out, updatedBy: row.updated_by ?? null, updatedAt: row.updated_at ?? null };
 }
 
+// 23514: a CHECK of the row rejected the patch, e.g. a closingEnd before the stored openingStart (the schema only
+// compares the two when both come in the same patch). It is the caller's input, not a server failure.
+const CHECK_VIOLATION = "23514";
+
 function unwrapRow({ data, error }) {
+  if (error?.code === CHECK_VIOLATION) throw createHttpError(400, "Los ajustes no son válidos: revisa que el horario de apertura sea anterior al de cierre.", "VALIDATION_ERROR");
   if (error) throw error;
   if (!data) throw new Error("Sugerido settings row not found");
   return data;
@@ -42,6 +66,9 @@ export function createSettingsRepo(client, { now = () => new Date() } = {}) {
       const row = {};
       for (const [key, column] of Object.entries(COLUMNS)) {
         if (patch[key] !== undefined) row[column] = patch[key];
+      }
+      for (const [key, [column]] of Object.entries(CARNES_COLUMNS)) {
+        if (patch.carnes?.[key] !== undefined) row[column] = patch.carnes[key];
       }
       if (Object.keys(row).length === 0) throw new Error("No settings to update");
       row.updated_by = userId;

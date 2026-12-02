@@ -1,5 +1,6 @@
 import { createHttpError } from "../../../shared/http/HttpError.js";
 import { normalizeFranja } from "../domain/dates.js";
+import { DEFAULT_UNIT } from "../domain/units.js";
 import { parseNullableNumeric, parseNumeric } from "./numeric.js";
 
 const FK_VIOLATION = "23503";
@@ -45,6 +46,7 @@ export function createSuggestionsRepo(client) {
     return {
       id: run.id,
       sedeId: run.sede_id,
+      unit: run.unit ?? DEFAULT_UNIT,
       weekStart: run.week_start,
       version: run.version,
       method: run.method,
@@ -84,7 +86,7 @@ export function createSuggestionsRepo(client) {
     },
 
     /** One transaction in the database (version = max + 1); the settings snapshot is mandatory. */
-    async saveRun({ sedeId, weekStart, method, settings, inputs, flags, warnings, dataAsOf, createdBy, slots }) {
+    async saveRun({ sedeId, weekStart, unit = DEFAULT_UNIT, method, settings, inputs, flags, warnings, dataAsOf, createdBy, slots }) {
       if (!settings) throw new Error("saveRun requires the settings snapshot");
       if (!Array.isArray(slots) || slots.length === 0) throw new Error("saveRun requires non-empty slots");
       const p_run = {
@@ -109,13 +111,13 @@ export function createSuggestionsRepo(client) {
         shortfall: s.shortfall,
         status: s.status,
       }));
-      const out = unwrap(await client.rpc("sugerido_save_run", { p_run, p_slots }));
+      const out = unwrap(await client.rpc("sugerido_save_run", { p_run, p_slots, p_unit: unit }));
       if (!out || !out.id || !Number.isInteger(out.version)) throw unexpected("sugerido_save_run");
       return { id: out.id, version: out.version };
     },
 
-    /** Highest-version run of a sede/week with its slots, or null when none exists. */
-    async getLatestRun(sedeId, weekStart) {
+    /** Highest-version run of a sede/week/unit with its slots, or null when none exists. */
+    async getLatestRun(sedeId, weekStart, unit = DEFAULT_UNIT) {
       return withSlots(
         unwrap(
           await client
@@ -123,6 +125,7 @@ export function createSuggestionsRepo(client) {
             .select("*")
             .eq("sede_id", sedeId)
             .eq("week_start", weekStart)
+            .eq("unit", unit)
             .order("version", { ascending: false })
             .limit(1)
             .maybeSingle(),
@@ -130,10 +133,10 @@ export function createSuggestionsRepo(client) {
       );
     },
 
-    /** The run of a sede/week with this exact version (runs are insert-only, so old versions stay readable), or null. */
-    async getRunByVersion(sedeId, weekStart, version) {
+    /** The run of a sede/week/unit with this exact version (runs are insert-only, so old versions stay readable), or null. */
+    async getRunByVersion(sedeId, weekStart, version, unit = DEFAULT_UNIT) {
       return withSlots(
-        unwrap(await client.from("sugerido_runs").select("*").eq("sede_id", sedeId).eq("week_start", weekStart).eq("version", version).maybeSingle()),
+        unwrap(await client.from("sugerido_runs").select("*").eq("sede_id", sedeId).eq("week_start", weekStart).eq("unit", unit).eq("version", version).maybeSingle()),
       );
     },
 
@@ -142,12 +145,13 @@ export function createSuggestionsRepo(client) {
       return withSlots(unwrap(await client.from("sugerido_runs").select("*").eq("id", runId).maybeSingle()));
     },
 
-    async getOverrides(sedeId, { desde, hasta }) {
+    async getOverrides(sedeId, { desde, hasta, unit = DEFAULT_UNIT }) {
       const rows = unwrap(
         await client
           .from("sugerido_overrides")
           .select("*")
           .eq("sede_id", sedeId)
+          .eq("unit", unit)
           .gte("fecha", desde)
           .lte("fecha", hasta)
           .order("fecha", { ascending: true })
@@ -165,7 +169,7 @@ export function createSuggestionsRepo(client) {
     },
 
     /** One transaction in the database. item.value null = remove the override. */
-    async applyOverrides({ sedeId, userId, items }) {
+    async applyOverrides({ sedeId, userId, items, unit = DEFAULT_UNIT }) {
       if (items.length === 0) return { upserted: 0, deleted: 0 };
       const p_items = items.map((i) => ({
         fecha: i.fecha,
@@ -174,7 +178,7 @@ export function createSuggestionsRepo(client) {
         suggested_at_edit: i.suggestedAtEdit ?? null,
         reason: i.reason ?? null,
       }));
-      const out = unwrap(await client.rpc("sugerido_apply_overrides", { p_sede: sedeId, p_items, p_user: userId }));
+      const out = unwrap(await client.rpc("sugerido_apply_overrides", { p_sede: sedeId, p_items, p_user: userId, p_unit: unit }));
       if (!out || !Number.isInteger(out.upserted) || !Number.isInteger(out.deleted)) throw unexpected("sugerido_apply_overrides");
       return { upserted: out.upserted, deleted: out.deleted };
     },

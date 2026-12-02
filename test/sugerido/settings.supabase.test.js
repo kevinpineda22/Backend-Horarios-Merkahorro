@@ -73,3 +73,8 @@ test("updateSettings with no recognised keys does not write; missing row errors"
   const none = fakeSupabase({ tables: { sugerido_settings: ok(null) } });
   await assert.rejects(createSettingsRepo(none.client).updateSettings({ minCashiers: 2 }, "u"), /not found/i);
 });
+
+test("a row CHECK violation (opening after closing) is a 400 for the caller, not a server error", async () => {
+  const { client } = fakeSupabase({ tables: { sugerido_settings: { data: null, error: { code: "23514", message: "sugerido_settings_carnes_chk" } } } });
+  await assert.rejects(createSettingsRepo(client).updateSettings({ carnes: { closingEnd: "05:45" } }, "u1"), (err) => err.statusCode === 400 && err.code === "VALIDATION_ERROR");
+});

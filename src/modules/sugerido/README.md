@@ -36,6 +36,17 @@ apart from the suggestion and survive a recompute.
 An override on a slot the run did not suggest is accepted (stored with `suggestedAtEdit: null`) and
 shown with `suggested: null`.
 
+## Demand units (`CAJAS` / `CARNES`)
+
+`GET .../weeks/:weekStart`, `POST .../runs` and `PUT .../overrides` accept `?unit=CAJAS|CARNES` (POST runs also `{ "unit" }` in the body; the query wins).
+No unit means `CAJAS`, and a CAJAS response is identical to what it was before; any other unit adds `unit` to the week view. Runs (own version counter),
+overrides and the pool are kept per unit. Accuracy and publish snapshots are CAJAS-only.
+
+`CARNES` (butcher counter, migration 017): demand from `merkahorro_siesa.ventas_pdv_resumen_negocio_franja` filtered by `settings.carnes.businessUnit`
+(`003`), pool = active employees with cargo AUXILIAR DE CARNICOS (accent-insensitive), no register cap. Headcount = `max(minStaff, ceil(docs per hour /
+(productivity * utilization)))` with the demand shifted by `demandShiftMinutes`, `openingCrew` people from `openingStart` until the first trading slot and
+`minStaff` from the last trading slot until `closingEnd` (see `domain/meatHeadcount.js`). The parameters live under `carnes` in `GET/PUT /settings`.
+
 ## Response shape notes
 
 - A slot has `suggested`, `required`, `available`, `shortfall`, `override`, `final` and `difference`. Orphan slots (a planner override on a

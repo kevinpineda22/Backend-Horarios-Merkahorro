@@ -8,9 +8,12 @@ import { assembleWeek, applyOverrides } from "./domain/merge.js";
 import { computeFreshness } from "./domain/freshness.js";
 import { isWeekInRange } from "./domain/weekRange.js";
 import { createAccuracyService } from "./accuracy.service.js";
+import { computeMeatHeadcount } from "./domain/meatHeadcount.js";
+import { DEFAULT_UNIT, UNITS, isCarnes, resolveCarnes } from "./domain/units.js";
 import { capSlots, countOverRegisters, derivedRegisters, effectiveRegisters, reconcileSlots, registersWarning } from "./domain/registers.js";
 
 const METHOD = "forecast-blend-v1";
+const METHOD_CARNES = "forecast-blend-v1+carnes";
 // The derived register count changes on the scale of months, so read paths reuse it for a few minutes.
 const REGISTERS_CACHE_TTL_MS = 10 * 60 * 1000;
 // After a failed load the read paths answer "unknown" without touching the database again for this long.
@@ -33,6 +36,12 @@ const snapshotOf = (settings) => {
   return { ...out, blockingAbsenceTypes: [...out.blockingAbsenceTypes] };
 };
 
+// The meat run also freezes the meat parameters it used (the cashier snapshot is unchanged).
+const snapshotFor = (settings, unit) => (isCarnes(unit) ? { ...snapshotOf(settings), carnes: resolveCarnes(settings.carnes) } : snapshotOf(settings));
+
+// The counter has no checkout registers: no derived count, no override, no cap.
+const NO_REGISTERS = Object.freeze({ derived: null, override: null, effective: null });
+
 /**
  * A planner may add coverage outside the historical pattern (a slot the run did not suggest), so such
  * overrides are kept and shown: final = override, with no suggestion or requirement to compare against.
@@ -50,7 +59,10 @@ const orphanOverrideSlots = (day, overrides) => {
 // 'HH:MM' zero-padded strings order correctly with a plain comparison (no locale involved).
 const byFranja = (a, b) => (a.franja < b.franja ? -1 : a.franja > b.franja ? 1 : 0);
 
-const emptyWeek = (sedeId, weekStart, registers) => ({ sedeId, weekStart, run: null, freshness: null, flags: null, warnings: [], registers, days: [] });
+// CAJAS views keep their historical shape byte for byte; any other unit says which one it is.
+const unitKey = (unit) => (unit === DEFAULT_UNIT ? {} : { unit });
+
+const emptyWeek = (sedeId, weekStart, registers, unit) => ({ sedeId, ...unitKey(unit), weekStart, run: null, freshness: null, flags: null, warnings: [], registers, days: [] });
 
 const toRegisters = (derived, override) => ({ derived, override: override ?? null, effective: effectiveRegisters({ derived, override }) });
 
@@ -114,7 +126,7 @@ export function createSugeridoService({ suggestionsRepo, settingsRepo, salesRepo
    * One run -> the week view. Freshness is derived from the clock here, never read from storage.
    * `registers` is the CURRENT state of the sede; `inputs.registers` is the snapshot the run was computed with.
    */
-  function composeWeek(sedeId, weekStart, run, overrides, registers) {
+  function composeWeek(sedeId, weekStart, run, overrides, registers, unit = DEFAULT_UNIT) {
     const { days: dayMeta, capacity, ...inputs } = run.inputs;
     const slotsByDay = new Map();
     for (const s of run.slots) {
@@ -138,6 +150,7 @@ export function createSugeridoService({ suggestionsRepo, settingsRepo, salesRepo
 
     return {
       sedeId,
+      ...unitKey(unit),
       weekStart,
       run: { id: run.id, version: run.version, method: run.method, createdAt: run.createdAt, createdBy: run.createdBy, persisted: run.id !== null },
       settings: run.settings,
@@ -151,19 +164,29 @@ export function createSugeridoService({ suggestionsRepo, settingsRepo, salesRepo
     };
   }
 
+  /** Rejects an unknown unit before any source or repository is touched (the routes validate it too). */
+  function assertUnit(unit) {
+    if (!UNITS.includes(unit)) throw createHttpError(400, "Unidad inválida.", "INVALID_UNIT");
+  }
+
   /** Rejects weeks outside the allowed window before any source or repository is touched. */
   function assertWeekInRange(weekStart) {
     if (!isWeekInRange(weekStart, bogotaToday(now()))) throw createHttpError(400, "La semana está fuera del rango permitido.", "WEEK_OUT_OF_RANGE");
   }
 
-  const loadOverrides = (sedeId, weekStart) =>
-    suggestionsRepo.getOverrides(sedeId, { desde: weekStart, hasta: addDays(weekStart, 6) });
+  // Cashier calls keep their original arguments; only another unit adds the unit.
+  const loadOverrides = (sedeId, weekStart, unit = DEFAULT_UNIT) =>
+    suggestionsRepo.getOverrides(sedeId, { desde: weekStart, hasta: addDays(weekStart, 6), ...unitKey(unit) });
+  const latestRun = (sedeId, weekStart, unit) =>
+    unit === DEFAULT_UNIT ? suggestionsRepo.getLatestRun(sedeId, weekStart) : suggestionsRepo.getLatestRun(sedeId, weekStart, unit);
 
-  async function readWeek(sede, weekStart) {
-    const registers = await currentRegisters(sede);
-    const run = await suggestionsRepo.getLatestRun(sede.sedeId, weekStart);
-    if (!run) return emptyWeek(sede.sedeId, weekStart, registers);
-    return composeWeek(sede.sedeId, weekStart, run, await loadOverrides(sede.sedeId, weekStart), registers);
+  const registersOf = (sede, unit) => (isCarnes(unit) ? NO_REGISTERS : currentRegisters(sede));
+
+  async function readWeek(sede, weekStart, unit = DEFAULT_UNIT) {
+    const registers = await registersOf(sede, unit);
+    const run = await latestRun(sede.sedeId, weekStart, unit);
+    if (!run) return emptyWeek(sede.sedeId, weekStart, registers, unit);
+    return composeWeek(sede.sedeId, weekStart, run, await loadOverrides(sede.sedeId, weekStart, unit), registers, unit);
   }
 
   // Read-only accuracy of a published week (needs the publish snapshots repo; without it the use case throws).
@@ -197,11 +220,13 @@ export function createSugeridoService({ suggestionsRepo, settingsRepo, salesRepo
       return settingsRepo.updateSettings(patch, user.id);
     },
 
-    async computeRun(user, sedeId, weekStart) {
+    async computeRun(user, sedeId, weekStart, unit = DEFAULT_UNIT) {
       assertWeekInRange(weekStart);
+      assertUnit(unit);
       const sede = await suggestionsRepo.getSede(sedeId); // unmapped / inactive -> 404 before any source
       const settings = await settingsRepo.getSettings();
-      const snapshot = snapshotOf(settings);
+      const snapshot = snapshotFor(settings, unit);
+      const meat = isCarnes(unit);
 
       // A failing source rejects the whole run: an unavailable pool is never an empty pool.
       const hasta = addDays(weekStart, 6);
@@ -209,21 +234,25 @@ export function createSugeridoService({ suggestionsRepo, settingsRepo, salesRepo
       // the second waited for the first and, past the pool's 5 s acquire timeout, failed as
       // "La base de ventas no está disponible". The other sources are not Postgres and stay parallel.
       const salesData = (async () => {
-        const historyData = await salesRepo.loadSlotHistory({ bodegas: sede.bodegas, desde: addDays(weekStart, -HISTORY_LOOKBACK_DAYS), hasta });
+        const window = { bodegas: sede.bodegas, desde: addDays(weekStart, -HISTORY_LOOKBACK_DAYS), hasta };
+        // The counter has no registers to count: it never asks the sales database for them.
+        if (meat) return [await salesRepo.loadSlotHistory({ ...window, unit, businessUnit: snapshot.carnes.businessUnit }), {}];
+        const historyData = await salesRepo.loadSlotHistory(window);
         const counts = await salesRepo.loadRegisterCounts({ bodegas: sede.bodegas, hasta });
         return [historyData, counts];
       })();
       const [[history, registerCounts], pool, absenceResult] = await Promise.all([
         salesData,
-        staffPort.getCashierPool(sedeId, weekStart),
+        meat ? staffPort.getMeatPool(sedeId, weekStart) : staffPort.getCashierPool(sedeId, weekStart),
         absencesPort.getAbsences({ weekStart, blockingTypes: snapshot.blockingAbsenceTypes }),
       ]);
 
       // Without sales data the forecast degrades to noHistory days (zeros), it is never invented.
       const dataAsOf = history.dataAsOf ?? null;
       const forecast = forecastWeek({ weekStart, dataAsOf: dataAsOf ?? addDays(weekStart, -1), slots: history.slots, daily: history.daily });
-      const productivity = dataAsOf ? computeProductivity(history.productivityRows, dataAsOf) : null;
-      const week = assembleWeek({ weekStart, forecast, productivity, settings: snapshot, pool, absences: absenceResult.absences });
+      // Meat productivity is a setting (invoices per butcher-hour): there are no per-person rows to derive it from.
+      const productivity = meat ? snapshot.carnes.productivity : dataAsOf ? computeProductivity(history.productivityRows, dataAsOf) : null;
+      const week = assembleWeek({ weekStart, forecast, productivity, settings: snapshot, pool, absences: absenceResult.absences, ...(meat ? { headcountFn: computeMeatHeadcount } : {}) });
 
       const venta = new Map(forecast.days.flatMap((d) => d.slots.map((s) => [`${d.fecha}|${s.franja}`, s.venta])));
       const uncappedSlots = week.days.flatMap((d) =>
@@ -233,7 +262,7 @@ export function createSugeridoService({ suggestionsRepo, settingsRepo, salesRepo
         })),
       );
       // Physical registers cap simultaneous cashiers: suggested (hence final) is limited, required keeps the real demand.
-      const registers = toRegisters(derivedRegisters(sede.bodegas, registerCounts), sede.registersOverride);
+      const registers = meat ? NO_REGISTERS : toRegisters(derivedRegisters(sede.bodegas, registerCounts), sede.registersOverride);
       const slots = capSlots(uncappedSlots, registers.effective);
       const capWarning = registersWarning({ registers: registers.effective, cappedSlots: countOverRegisters(uncappedSlots, registers.effective) });
       const flags = {
@@ -250,33 +279,35 @@ export function createSugeridoService({ suggestionsRepo, settingsRepo, salesRepo
         capacity: week.capacity,
         days: week.days.map(({ slots: _slots, ...meta }) => meta),
       };
-      const run = { method: METHOD, settings: snapshot, inputs, flags, warnings: capWarning ? [...absenceResult.warnings, capWarning] : absenceResult.warnings, dataAsOf, createdBy: user.id, slots };
+      const run = { method: meat ? METHOD_CARNES : METHOD, settings: snapshot, inputs, flags, warnings: capWarning ? [...absenceResult.warnings, capWarning] : absenceResult.warnings, dataAsOf, createdBy: user.id, slots };
 
       // sugerido_save_run rejects a run without slots (no day had any history): answer from memory.
       if (slots.length === 0) {
-        return composeWeek(sedeId, weekStart, { ...run, id: null, version: null, createdAt: now().toISOString() }, [], registers);
+        return composeWeek(sedeId, weekStart, { ...run, id: null, version: null, createdAt: now().toISOString() }, [], registers, unit);
       }
       // Compose from the run THIS call saved: re-reading "latest" could return a concurrent recompute's run.
-      const saved = await suggestionsRepo.saveRun({ sedeId, weekStart, ...run });
+      const saved = await suggestionsRepo.saveRun({ sedeId, weekStart, ...unitKey(unit), ...run });
       const savedRun = await suggestionsRepo.getRunById(saved.id);
       if (!savedRun) throw new Error("Saved run could not be read back");
-      return composeWeek(sedeId, weekStart, savedRun, await loadOverrides(sedeId, weekStart), registers);
+      return composeWeek(sedeId, weekStart, savedRun, await loadOverrides(sedeId, weekStart, unit), registers, unit);
     },
 
     /** Latest run + overrides, or an explicit empty state (200) when the week has no run yet. */
-    async getWeek(_user, sedeId, weekStart) {
+    async getWeek(_user, sedeId, weekStart, unit = DEFAULT_UNIT) {
       assertWeekInRange(weekStart);
-      return readWeek(await suggestionsRepo.getSede(sedeId), weekStart);
+      assertUnit(unit);
+      return readWeek(await suggestionsRepo.getSede(sedeId), weekStart, unit);
     },
 
     /** items: [{ fecha, franja, value }]; value null removes the override. */
-    async saveOverrides(user, sedeId, weekStart, items) {
+    async saveOverrides(user, sedeId, weekStart, items, unit = DEFAULT_UNIT) {
       assertWeekInRange(weekStart);
+      assertUnit(unit);
       const sede = await suggestionsRepo.getSede(sedeId);
-      const run = await suggestionsRepo.getLatestRun(sedeId, weekStart);
+      const run = await latestRun(sedeId, weekStart, unit);
       if (!run) throw createHttpError(409, "Calcula el sugerido de la semana antes de ajustarlo.", "NO_RUN");
-      // Nobody can sit more cashiers than there are registers. Unknown registers never block.
-      const registers = await currentRegisters(sede);
+      // Nobody can sit more cashiers than there are registers. Unknown registers never block (and the counter has none).
+      const registers = await registersOf(sede, unit);
       if (registers.effective !== null) {
         const exceeded = items.filter((i) => i.value !== null && i.value > registers.effective).map(({ fecha, franja, value }) => ({ fecha, franja, value }));
         if (exceeded.length > 0) {
@@ -290,9 +321,10 @@ export function createSugeridoService({ suggestionsRepo, settingsRepo, salesRepo
       await suggestionsRepo.applyOverrides({
         sedeId,
         userId: user.id,
+        ...unitKey(unit),
         items: items.map(({ fecha, franja, value }) => ({ fecha, franja, value, suggestedAtEdit: suggested.get(`${fecha}|${franja}`) ?? null })),
       });
-      return readWeek(sede, weekStart);
+      return readWeek(sede, weekStart, unit);
     },
   };
 }

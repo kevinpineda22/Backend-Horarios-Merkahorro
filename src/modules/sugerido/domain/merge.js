@@ -24,10 +24,12 @@ function buildSlot(h, available) {
 /**
  * Combines forecast + productivity + availability into the per-day / per-slot result.
  * forecast: forecastWeek() output. pool/absences feed computeAvailability.
+ * headcountFn (optional): replaces the per-day headcount rule ({ slots, productivity, settings } -> per-slot result);
+ * the default is the cashier rule, so callers that do not pass it are unchanged.
  */
-export function assembleWeek({ weekStart, forecast, productivity, settings, pool, absences }) {
+export function assembleWeek({ weekStart, forecast, productivity, settings, pool, absences, headcountFn = computeHeadcount }) {
   const headcounts = forecast.days.map((day) =>
-    computeHeadcount({ slots: day.slots.map((s) => ({ franja: s.franja, docs: s.docs })), productivity, settings })
+    headcountFn({ slots: day.slots.map((s) => ({ franja: s.franja, docs: s.docs })), productivity, settings })
   );
 
   const requiredHoursByDay = {};

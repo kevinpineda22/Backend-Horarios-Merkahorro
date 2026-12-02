@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isoDow, toEpochDay, weekDates } from "./domain/dates.js";
 import { NOVEDAD_TYPES } from "../novedades/domain/novedadTypes.js";
+import { DEFAULT_UNIT, UNITS } from "./domain/units.js";
 
 export const MAX_OVERRIDE_ITEMS = 700;
 const MAX_HEADCOUNT = 2_147_483_647; // Postgres int4: the column behind sugerido_overrides.headcount
@@ -29,6 +30,16 @@ export const weekParamsSchema = z.object({ sedeId, weekStart });
 export const accuracyParamsSchema = z.object({ sedeId });
 // GET /sedes/:sedeId/accuracy?weekStart=YYYY-MM-DD (a Monday)
 export const accuracyQuerySchema = z.object({ weekStart });
+
+// Demand unit of a request (?unit=CARNES or body { unit }). Optional: a request without it is CAJAS. Case-insensitive.
+const unitField = z.preprocess(
+  (v) => (typeof v === "string" ? v.trim().toUpperCase() : v),
+  z.enum(UNITS, { errorMap: () => ({ message: `Unidad inválida (use ${UNITS.join(" o ")})` }) }),
+);
+export const unitQuerySchema = z.object({ unit: unitField.optional() });
+export const unitBodySchema = z.preprocess((v) => v ?? {}, z.object({ unit: unitField.optional() }));
+/** The unit of a request: query wins over body; CAJAS when neither is given. */
+export const unitOf = (req) => req.query?.unit ?? req.body?.unit ?? DEFAULT_UNIT;
 
 // 15-minute boundary, 'HH:MM' only (the database column is time).
 const franja = z.string().regex(/^([01]\d|2[0-3]):(00|15|30|45)$/, "Franja inválida (use HH:MM en intervalos de 15 minutos)");
@@ -73,11 +84,39 @@ const MAX_DAY_HOURS = 24;
 const MAX_MIN_CASHIERS = 100;
 const MAX_STALE_DAYS = 365;
 const MIN_UTILIZATION = 0.1;
+// Meat counter. The productivity floor works like MIN_UTILIZATION: required = docs / (productivity * utilization), so a
+// typo near zero would blow every slot up. The ceiling and the staff limits are sanity limits, not business rules.
+const MIN_MEAT_PRODUCTIVITY = 0.5;
+const MAX_MEAT_PRODUCTIVITY = 100;
+const MAX_MEAT_STAFF = 50;
+const MAX_DEMAND_SHIFT_MINUTES = 60;
 
 const hours = (max) =>
   z.number({ invalid_type_error: "Debe ser un número" }).finite().gt(0, "Debe ser mayor que 0").max(max, `No puede superar ${max}`);
 const wholeNumber = (min, max) =>
   z.number({ invalid_type_error: "Debe ser un número entero" }).int("Debe ser un número entero").min(min, `Debe ser al menos ${min}`).max(max, `No puede superar ${max}`);
+
+const slotTime = (label) => z.string({ invalid_type_error: `${label} debe ser una hora HH:MM` }).regex(/^([01]\d|2[0-3]):(00|15|30|45)$/, `${label} debe ser una hora HH:MM en intervalos de 15 minutos`);
+
+/** Meat counter settings: a partial object under `carnes`; unknown keys are stripped. */
+export const carnesPatchSchema = z
+  .object({
+    businessUnit: z.string({ invalid_type_error: "Debe ser un texto" }).trim().regex(/^[0-9A-Za-z]{1,10}$/, "La unidad de negocio debe ser alfanumérica (1 a 10 caracteres)"),
+    productivity: z
+      .number({ invalid_type_error: "Debe ser un número" })
+      .min(MIN_MEAT_PRODUCTIVITY, `Debe ser al menos ${MIN_MEAT_PRODUCTIVITY}`)
+      .max(MAX_MEAT_PRODUCTIVITY, `No puede superar ${MAX_MEAT_PRODUCTIVITY}`),
+    minStaff: wholeNumber(0, MAX_MEAT_STAFF),
+    openingCrew: wholeNumber(0, MAX_MEAT_STAFF),
+    openingStart: slotTime("La hora de apertura"),
+    closingEnd: slotTime("La hora de cierre"),
+    demandShiftMinutes: wholeNumber(-MAX_DEMAND_SHIFT_MINUTES, MAX_DEMAND_SHIFT_MINUTES).refine((n) => n % 15 === 0, "Debe ser múltiplo de 15 minutos"),
+  })
+  .partial()
+  .refine((c) => Object.values(c).some((v) => v !== undefined), { message: "Debes enviar al menos un parámetro de carnes" })
+  .refine((c) => c.openingStart === undefined || c.closingEnd === undefined || c.openingStart < c.closingEnd, {
+    message: "La apertura debe ser anterior al cierre",
+  });
 
 /**
  * Partial settings update: at least one recognised key, unknown keys are stripped (so id,
@@ -97,6 +136,7 @@ export const settingsPatchSchema = z
     maxWorkingDaysPerWeek: wholeNumber(1, 7),
     minCashiers: wholeNumber(0, MAX_MIN_CASHIERS),
     staleAfterDays: wholeNumber(0, MAX_STALE_DAYS),
+    carnes: carnesPatchSchema,
     blockingAbsenceTypes: z
       .array(z.enum(NOVEDAD_TYPES, { errorMap: () => ({ message: "Tipo de ausencia inválido" }) }), {
         invalid_type_error: "Se esperaba una lista de tipos de ausencia",

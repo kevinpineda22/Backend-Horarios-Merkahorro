@@ -4,7 +4,7 @@ import { validate } from "../../shared/http/validate.js";
 import { loadAccess, requireRole, requireSede } from "../../shared/http/authorize.js";
 import { createServiceKeyAuth } from "../../shared/http/serviceKey.js";
 import { createSugeridoServiceRouter } from "./sugerido.service.routes.js";
-import { createOverridesBodySchema, registersBodySchema, sedeParamsSchema, settingsPatchSchema, weekParamsSchema, accuracyParamsSchema, accuracyQuerySchema } from "./sugerido.schemas.js";
+import { createOverridesBodySchema, registersBodySchema, sedeParamsSchema, settingsPatchSchema, weekParamsSchema, accuracyParamsSchema, accuracyQuerySchema, unitBodySchema, unitOf, unitQuerySchema } from "./sugerido.schemas.js";
 
 /**
  * /api/sugerido. Dependencies are injected so tests run with fakes:
@@ -26,7 +26,7 @@ export function createSugeridoRouter({
   const sedeOf = (req) => req.params.sedeId;
   // The body schema depends on the week in the URL (override dates must fall inside it).
   const validateOverrides = (req, res, next) =>
-    validate({ params: weekParamsSchema, body: createOverridesBodySchema(req.params.weekStart) })(req, res, next);
+    validate({ params: weekParamsSchema, query: unitQuerySchema, body: createOverridesBodySchema(req.params.weekStart) })(req, res, next);
 
   // Machine-to-machine routes (daily recalculation) come first: they use a service key, not a session.
   router.use("/service", createSugeridoServiceRouter({ serviceKeyAuth, service }));
@@ -74,22 +74,22 @@ export function createSugeridoRouter({
   router.get(
     "/sedes/:sedeId/weeks/:weekStart",
     readers,
-    validate({ params: weekParamsSchema }),
+    validate({ params: weekParamsSchema, query: unitQuerySchema }),
     requireSede(sedeOf),
     asyncHandler(async (req, res) => {
       const { sedeId, weekStart } = req.params;
-      res.json({ data: await service.getWeek(req.user, sedeId, weekStart) });
+      res.json({ data: await service.getWeek(req.user, sedeId, weekStart, unitOf(req)) });
     }),
   );
 
   router.post(
     "/sedes/:sedeId/weeks/:weekStart/runs",
     writers,
-    validate({ params: weekParamsSchema }),
+    validate({ params: weekParamsSchema, query: unitQuerySchema, body: unitBodySchema }),
     requireSede(sedeOf),
     asyncHandler(async (req, res) => {
       const { sedeId, weekStart } = req.params;
-      const week = await service.computeRun(req.user, sedeId, weekStart);
+      const week = await service.computeRun(req.user, sedeId, weekStart, unitOf(req));
       // A week without any sales history yields zeros that are NOT saved (the save RPC rejects zero
       // slots), so it answers 200; 201 is reserved for runs that were persisted.
       res.status(week.run.persisted ? 201 : 200).json({ data: week });
@@ -103,7 +103,7 @@ export function createSugeridoRouter({
     requireSede(sedeOf),
     asyncHandler(async (req, res) => {
       const { sedeId, weekStart } = req.params;
-      res.json({ data: await service.saveOverrides(req.user, sedeId, weekStart, req.body) });
+      res.json({ data: await service.saveOverrides(req.user, sedeId, weekStart, req.body, unitOf(req)) });
     }),
   );
 
