@@ -16,11 +16,12 @@ const loanExists = () => createHttpError(409, "Esta persona ya está prestada es
  *   repo             employeeLoans.supabase.js (listActiveByWeek / findActive / findActiveById / create / revoke)
  *   empleadosService findByCedula(cedula) -> the directory row (active or pre-contractual) or null
  *   sedeRepo         getSede(sedeId) (404 SEDE_NOT_MAPPED when unknown, inactive or without bodegas) / listSedes() (names)
+ *   profilesRepo     findById(userId) -> { nombre } (optional; names who registered the loan)
  *   shiftsRepo       hasShiftsInSedeWeek({ cedula, sedeId, from, to }) -> boolean (any tipo, any schedule of the sede)
  * Who creates or cancels: an admin, or a planner whose access covers the person's HOME sede (same rule as the cashier
  * marks). Viewers only read.
  */
-export function createEmployeeLoansService({ repo, empleadosService, sedeRepo, shiftsRepo, now = () => new Date() }) {
+export function createEmployeeLoansService({ repo, empleadosService, sedeRepo, shiftsRepo, profilesRepo = null, now = () => new Date() }) {
   const assertWriter = (access) => {
     if (!access || !WRITER_ROLES.includes(access.role)) throw forbiddenRole();
   };
@@ -29,9 +30,19 @@ export function createEmployeeLoansService({ repo, empleadosService, sedeRepo, s
     return new Map((await sedeRepo.listSedes()).map((s) => [s.sedeId, s.nombre]));
   }
 
+  function nameResolver() {
+    const cache = new Map();
+    return (userId) => {
+      if (!userId || !profilesRepo) return Promise.resolve(null);
+      if (!cache.has(userId)) cache.set(userId, profilesRepo.findById(userId).then((p) => String(p?.nombre ?? "").trim() || null, () => null));
+      return cache.get(userId);
+    };
+  }
+
   async function toDtos(loans) {
     if (loans.length === 0) return [];
     const names = await sedeNames();
+    const nameOf = nameResolver();
     return Promise.all(
       loans.map(async (loan) => {
         const employee = await empleadosService.findByCedula(loan.cedula);
@@ -47,6 +58,7 @@ export function createEmployeeLoansService({ repo, empleadosService, sedeRepo, s
           weekStart: loan.weekStart,
           motivo: loan.motivo ?? null,
           createdAt: loan.createdAt ?? null,
+          createdByName: await nameOf(loan.createdBy),
         };
       }),
     );

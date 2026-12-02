@@ -85,6 +85,29 @@ export function createNovedadesService({
     if (missing.length) throw validationError(missing);
   }
 
+  /** One cached id -> display name lookup per request; null when there is no id or no name. */
+  function nameResolver() {
+    const cache = new Map();
+    return (userId) => {
+      if (!userId || !profilesRepo) return Promise.resolve(null);
+      if (!cache.has(userId)) cache.set(userId, profilesRepo.findById(userId).then((p) => String(p?.nombre ?? "").trim() || null, () => null));
+      return cache.get(userId);
+    };
+  }
+
+  /** The public DTO plus the display names of who created, last edited and cancelled the record. */
+  async function toNamedDtos(rows) {
+    const nameOf = nameResolver();
+    return Promise.all(
+      rows.map(async (row) => ({
+        ...toNovedadDto(row),
+        createdByName: await nameOf(row.created_by),
+        updatedByName: await nameOf(row.updated_by),
+        anuladaPorName: await nameOf(row.anulada_por),
+      })),
+    );
+  }
+
   /** The leader who registers the novedad: id from the session, name from profiles (never the client). */
   async function responsableOf(user) {
     const profile = profilesRepo ? await profilesRepo.findById(user.id) : null;
@@ -184,7 +207,7 @@ export function createNovedadesService({
         limit: LIST_CAP + 1,
       });
       return {
-        data: rows.slice(0, LIST_CAP).map(toNovedadDto),
+        data: await toNamedDtos(rows.slice(0, LIST_CAP)),
         truncated: rows.length > LIST_CAP,
         warnings: [],
       };
@@ -194,7 +217,7 @@ export function createNovedadesService({
       const row = await repo.findById(id);
       if (!row) throw notFound();
       if (!canAccessSede(access, row.sede_id)) throw forbiddenSede();
-      return { data: toNovedadDto(row), warnings: [] };
+      return { data: (await toNamedDtos([row]))[0], warnings: [] };
     },
 
     async createUpload(access, { kind, contentType, sedeId }) {
@@ -256,7 +279,7 @@ export function createNovedadesService({
       };
       const warnings = await overlapWarnings(draft);
       const created = await repo.insert(draft);
-      return { data: toNovedadDto(created), warnings };
+      return { data: (await toNamedDtos([created]))[0], warnings };
     },
 
     async update(access, user, id, patch) {
@@ -282,7 +305,7 @@ export function createNovedadesService({
         { onlyActive: true },
       );
       if (!updated) throw cancelled();
-      return { data: toNovedadDto(updated), warnings: await overlapWarnings(merged, id) };
+      return { data: (await toNamedDtos([updated]))[0], warnings: await overlapWarnings(merged, id) };
     },
 
     async anular(access, user, id, { motivo }) {
@@ -301,7 +324,7 @@ export function createNovedadesService({
         { onlyActive: true },
       );
       if (!updated) throw cancelled();
-      return { data: toNovedadDto(updated), warnings: [] };
+      return { data: (await toNamedDtos([updated]))[0], warnings: [] };
     },
   };
 }

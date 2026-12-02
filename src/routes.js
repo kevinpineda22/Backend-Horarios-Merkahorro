@@ -112,6 +112,7 @@ export default createRoutes({
         empleadosService,
         sedeRepo: createSuggestionsRepo(lazyClient),
         shiftsRepo: createHorariosRepo(lazyClient),
+        profilesRepo: createProfilesRepo(lazyClient),
       }),
     }),
     // Mounted before "/horarios" so the shift router never sees payroll paths.

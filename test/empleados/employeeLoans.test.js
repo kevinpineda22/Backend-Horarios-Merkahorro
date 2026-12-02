@@ -162,6 +162,8 @@ function fakeLoansRepo(initial = []) {
   };
 }
 
+const PROFILES = { "u-planner": { nombre: "Líder Plaza" }, "u-admin": { nombre: "Analista" }, "u-noname": {} };
+
 function setup({ loans = [], shifts = [], mappedSedes = ["s1", "s2", "s3"], throwOnCreate = null, shiftsAppearAfterCreate = false } = {}) {
   const repo = fakeLoansRepo(loans);
   if (throwOnCreate) {
@@ -182,6 +184,7 @@ function setup({ loans = [], shifts = [], mappedSedes = ["s1", "s2", "s3"], thro
       },
       async listSedes() { return [{ sedeId: "s1", nombre: "Centro" }, { sedeId: "s2", nombre: "Norte" }]; },
     },
+    profilesRepo: { async findById(id) { return PROFILES[id] ?? null; } },
     shiftsRepo: {
       async hasShiftsInSedeWeek(args) {
         shiftCalls.push(args);
@@ -200,7 +203,7 @@ test("create: a planner of the HOME sede lends her; the DTO carries names and th
   const out = await service.create(PLANNER_HOME, USER, body());
   assert.deepEqual(out, {
     id: lid(1), cedula: "111111", nombre: "Ana Cajera", cargo: "Cajera", homeSedeId: "s1", homeSedeNombre: "Centro",
-    hostSedeId: "s2", hostSedeNombre: "Norte", weekStart: W, motivo: "Apoyo", createdAt: "2031-01-08T15:00:00.000Z",
+    hostSedeId: "s2", hostSedeNombre: "Norte", weekStart: W, motivo: "Apoyo", createdAt: "2031-01-08T15:00:00.000Z", createdByName: "Líder Plaza",
   });
   assert.deepEqual(repo.state.calls[0][1], { cedula: "111111", homeSedeId: "s1", hostSedeId: "s2", weekStart: W, motivo: "Apoyo", userId: USER.id });
 });
@@ -348,10 +351,23 @@ test("list: admin sees every loan of the week, others only those whose home OR h
   assert.deepEqual(await ids(VIEWER_HOST), ["a"], "host of a");
   assert.deepEqual(await ids(VIEWER_OTHER), ["b", "c"]);
   const first = (await service.list(ADMIN, { weekStart: W })).find((l) => l.id === "a");
-  assert.deepEqual(Object.keys(first).sort(), ["cargo", "cedula", "createdAt", "homeSedeId", "homeSedeNombre", "hostSedeId", "hostSedeNombre", "id", "motivo", "nombre", "weekStart"]);
+  assert.deepEqual(Object.keys(first).sort(), ["cargo", "cedula", "createdAt", "createdByName", "homeSedeId", "homeSedeNombre", "hostSedeId", "hostSedeNombre", "id", "motivo", "nombre", "weekStart"]);
   const unknown = (await service.list(ADMIN, { weekStart: W })).find((l) => l.id === "c");
   assert.equal(unknown.nombre, null);
   assert.equal(unknown.cargo, null);
+  assert.equal(first.createdByName, "Analista", "resolved from the stored author");
+});
+
+test("list: createdByName is null when the author has no name, no id or no profile", async () => {
+  const loans = [
+    { ...LOAN, id: "a", createdBy: "u-noname" },
+    { ...LOAN, id: "b", createdBy: null },
+    { ...LOAN, id: "c", createdBy: "u-gone" },
+  ];
+  const { service } = setup({ loans });
+  const out = await service.list(ADMIN, { weekStart: W });
+  assert.deepEqual(out.map((l) => l.createdByName), [null, null, null]);
+  assert.ok(out.every((l) => "createdAt" in l));
 });
 
 // ---------------------------------------------------------------------------
