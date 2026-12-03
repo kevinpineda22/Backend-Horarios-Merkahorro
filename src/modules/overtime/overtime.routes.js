@@ -4,6 +4,7 @@ import { asyncHandler } from "../../shared/http/asyncHandler.js";
 import { validate } from "../../shared/http/validate.js";
 import { loadAccess, requireRole, requireSede } from "../../shared/http/authorize.js";
 import { isoDow, toEpochDay } from "../sugerido/domain/dates.js";
+import { TEAM_CAJEROS, overtimeTeamKey } from "../horarios/domain/teams.js";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const isMonday = (value) => {
@@ -20,6 +21,13 @@ export const weekParamsSchema = z.object({
   weekStart: z.string().regex(DATE_RE, "Fecha inválida (YYYY-MM-DD)").refine(isMonday, "weekStart debe ser un lunes válido (YYYY-MM-DD)"),
 });
 
+// The team an overtime request or read belongs to: the cashiers (default) or the meat counter (either spelling of its
+// cargo); any other team has no overtime budget. The value is stored in its canonical form.
+const teamKeySchema = z
+  .string({ invalid_type_error: "El equipo no es válido" })
+  .refine((value) => overtimeTeamKey(value) !== null, "Las horas extra solo aplican al equipo de cajas y al de carnes")
+  .transform((value) => overtimeTeamKey(value));
+
 // Hours in half-hour steps, more than 0 and at most 100; a reason is mandatory.
 export const requestBodySchema = z.object({
   hours: z
@@ -28,7 +36,10 @@ export const requestBodySchema = z.object({
     .max(100, "No puedes pedir más de 100 horas")
     .refine((n) => Number.isInteger(n * 2), "Las horas van en pasos de media hora"),
   motivo: z.string({ required_error: "El motivo es obligatorio" }).trim().min(1, "El motivo es obligatorio").max(500, "El motivo no puede superar 500 caracteres"),
+  teamKey: teamKeySchema.optional(),
 });
+
+export const weekQuerySchema = z.object({ teamKey: teamKeySchema.optional() });
 
 export const decisionBodySchema = z.object({
   decision: z.enum(["APROBADA", "RECHAZADA"], { errorMap: () => ({ message: "La decisión debe ser APROBADA o RECHAZADA" }) }),
@@ -59,9 +70,11 @@ export function createOvertimeRouter({ authenticate, accessRepo, service }) {
     base,
     ...withAccess,
     requireRole("admin", "planner", "viewer"),
-    validate({ params: weekParamsSchema }),
+    validate({ params: weekParamsSchema, query: weekQuerySchema }),
     sede,
-    asyncHandler(async (req, res) => res.json({ data: await service.forWeek(req.access, req.params.sedeId, req.params.weekStart) })),
+    asyncHandler(async (req, res) =>
+      res.json({ data: await service.forWeek(req.access, req.params.sedeId, req.params.weekStart, req.query.teamKey ?? TEAM_CAJEROS) }),
+    ),
   );
 
   router.post(

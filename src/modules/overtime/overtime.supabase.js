@@ -1,7 +1,7 @@
 import { createHttpError } from "../../shared/http/HttpError.js";
 
 const TABLE = "overtime_requests";
-const COLUMNS = "id, sede_id, week_start, hours, motivo, status, requested_by, requested_at, decided_by, decided_at, decision_comment";
+const COLUMNS = "id, sede_id, week_start, team_key, hours, motivo, status, requested_by, requested_at, decided_by, decided_at, decision_comment";
 const UNIQUE_VIOLATION = "23505";
 
 const iso = (value) => (value ? new Date(value).toISOString() : null);
@@ -9,6 +9,7 @@ const toRow = (r) => ({
   id: r.id,
   sedeId: r.sede_id,
   weekStart: r.week_start,
+  teamKey: r.team_key ?? "CAJEROS",
   hours: Number(r.hours),
   motivo: r.motivo,
   status: r.status,
@@ -19,7 +20,7 @@ const toRow = (r) => ({
   decisionComment: r.decision_comment ?? null,
 });
 
-/** Overtime requests over `overtime_requests` (migration 014), plus the sede name for the e-mails. */
+/** Overtime requests over `overtime_requests` (migrations 014 and 018: one team per request), plus the sede name for the e-mails. */
 export function createOvertimeRepo(client) {
   const many = async (query) => {
     const { data, error } = await query;
@@ -39,18 +40,20 @@ export function createOvertimeRepo(client) {
       return data ? { sedeId: data.sede_id, nombre: data.nombre ?? data.sede_id } : null;
     },
 
-    findPending: (sedeId, weekStart) =>
-      one(client.from(TABLE).select(COLUMNS).eq("sede_id", sedeId).eq("week_start", weekStart).eq("status", "PENDIENTE").maybeSingle()),
+    findPending: (sedeId, weekStart, teamKey = "CAJEROS") =>
+      one(
+        client.from(TABLE).select(COLUMNS).eq("sede_id", sedeId).eq("week_start", weekStart).eq("team_key", teamKey).eq("status", "PENDIENTE").maybeSingle(),
+      ),
 
-    /** A concurrent second pending request for the same week loses on the unique index: 409, never a duplicate. */
-    async create({ sedeId, weekStart, hours, motivo, requestedBy }) {
+    /** A concurrent second pending request of the same team and week loses on the unique index: 409, never a duplicate. */
+    async create({ sedeId, weekStart, teamKey = "CAJEROS", hours, motivo, requestedBy }) {
       const { data, error } = await client
         .from(TABLE)
-        .insert({ sede_id: sedeId, week_start: weekStart, hours, motivo, requested_by: requestedBy })
+        .insert({ sede_id: sedeId, week_start: weekStart, team_key: teamKey, hours, motivo, requested_by: requestedBy })
         .select(COLUMNS)
         .single();
       if (error?.code === UNIQUE_VIOLATION) {
-        throw createHttpError(409, "Ya hay una solicitud de horas extra pendiente para esta semana.", "OVERTIME_REQUEST_PENDING");
+        throw createHttpError(409, "Ya hay una solicitud de horas extra pendiente para este equipo en esta semana.", "OVERTIME_REQUEST_PENDING");
       }
       if (error) throw error;
       return toRow(data);

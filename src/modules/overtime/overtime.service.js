@@ -1,8 +1,10 @@
 import { createHttpError } from "../../shared/http/HttpError.js";
 import { canAccessSede } from "../../shared/http/authorize.js";
+import { TEAM_CAJEROS, overtimeTeamKey } from "../horarios/domain/teams.js";
 import { decisionEmail, requestEmail } from "./overtimeEmail.js";
 
-// Extra overtime requests (migration 014). The team of a sede has 10 h of overtime a week; when a leader needs more,
+// Extra overtime requests (migrations 014 and 018). The cashier team and the meat counter team of a sede each have 10 h of
+// overtime a week (a request carries its team; approved hours only raise the budget of THAT team); when a leader needs more,
 // they ask for a number of hours with a reason. The approvers (Anny, Ramiro) get an e-mail, open Autorizaciones in the
 // app and approve or reject; ONE decision is enough. Approved hours raise that sede-week's overtime budget.
 
@@ -24,7 +26,7 @@ const weekText = (weekStart) => {
 
 /**
  * Ports:
- *   repo         findSede / findPending / create / listByWeek / listByStatus / findById / decide (conditional on PENDIENTE)
+ *   repo         findSede / findPending(sedeId, weekStart, teamKey) / create / listByWeek / listByStatus / findById / decide (conditional on PENDIENTE)
  *   profilesRepo findById -> { nombre, correo }
  *   mailer       send({ to, subject, html, text }); a failure never undoes a request or a decision
  */
@@ -43,12 +45,16 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
     };
   }
 
+  // Rows without a team (a repo that predates migration 018) are the cashiers'.
+  const teamOf = (row) => overtimeTeamKey(row.teamKey ?? TEAM_CAJEROS) ?? row.teamKey;
+
   async function toDto(row, profileOf, sedeNombre) {
     return {
       id: row.id,
       sedeId: row.sedeId,
       sedeNombre: sedeNombre ?? null,
       weekStart: row.weekStart,
+      teamKey: teamOf(row),
       hours: Number(row.hours),
       motivo: row.motivo,
       status: row.status,
@@ -93,29 +99,32 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
     },
 
     /** A leader (admin / planner of the sede) asks for extra overtime hours for one sede-week. */
-    async request(access, user, sedeId, weekStart, { hours, motivo }) {
+    async request(access, user, sedeId, weekStart, { hours, motivo, teamKey: rawTeamKey = TEAM_CAJEROS }) {
+      const teamKey = overtimeTeamKey(rawTeamKey);
+      if (!teamKey) throw createHttpError(400, "Las horas extra solo aplican al equipo de cajas y al de carnes.", "OVERTIME_TEAM_INVALID");
       if (!access || !WRITER_ROLES.includes(access.role)) throw createHttpError(403, "No tienes permisos para realizar esta acción.", "FORBIDDEN_ROLE");
       if (!canAccessSede(access, sedeId)) throw createHttpError(403, "No tienes acceso a esta sede.", "FORBIDDEN_SEDE");
       const sede = await repo.findSede(sedeId);
       if (!sede) throw createHttpError(404, "Sede no encontrada.", "SEDE_NOT_FOUND");
-      if (await repo.findPending(sedeId, weekStart)) {
-        throw createHttpError(409, "Ya hay una solicitud de horas extra pendiente para esta semana.", "OVERTIME_REQUEST_PENDING");
+      if (await repo.findPending(sedeId, weekStart, teamKey)) {
+        throw createHttpError(409, "Ya hay una solicitud de horas extra pendiente para este equipo en esta semana.", "OVERTIME_REQUEST_PENDING");
       }
-      const row = await repo.create({ sedeId, weekStart, hours, motivo, requestedBy: user.id });
+      const row = await repo.create({ sedeId, weekStart, teamKey, hours, motivo, requestedBy: user.id });
       const profileOf = profileResolver();
       const request = await toDto(row, profileOf, sede.nombre);
       const who = request.requestedBy ?? user.email ?? "Un líder";
       const emailSent = await sendSafely({
         to: [...approverSet],
-        ...requestEmail({ requester: who, sedeNombre: sede.nombre, weekText: weekText(weekStart), hours, motivo, link }),
+        ...requestEmail({ requester: who, sedeNombre: sede.nombre, weekText: weekText(weekStart), hours, motivo, link, teamKey }),
       });
       return { request, emailSent };
     },
 
-    /** The requests of one sede-week (newest first) and the hours approved for it. */
-    async forWeek(access, sedeId, weekStart) {
+    /** The requests of ONE team in a sede-week (newest first; the cashiers by default) and the hours approved for that team. */
+    async forWeek(access, sedeId, weekStart, teamKey = TEAM_CAJEROS) {
       if (!canAccessSede(access, sedeId)) throw createHttpError(403, "No tienes acceso a esta sede.", "FORBIDDEN_SEDE");
-      const rows = await repo.listByWeek(sedeId, weekStart);
+      const team = overtimeTeamKey(teamKey) ?? teamKey;
+      const rows = (await repo.listByWeek(sedeId, weekStart)).filter((r) => teamOf(r) === team);
       const profileOf = profileResolver();
       const items = await Promise.all(
         [...rows].sort((a, b) => String(b.requestedAt).localeCompare(String(a.requestedAt))).map((r) => toDto(r, profileOf)),
@@ -155,7 +164,7 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
         const approved = decision === "APROBADA";
         emailSent = await sendSafely({
           to: [leader.correo],
-          ...decisionEmail({ approver: request.decidedBy ?? "Un aprobador", approved, sedeNombre: request.sedeNombre, weekText: weekText(decided.weekStart), hours: decided.hours, comment }),
+          ...decisionEmail({ approver: request.decidedBy ?? "Un aprobador", approved, sedeNombre: request.sedeNombre, weekText: weekText(decided.weekStart), hours: decided.hours, comment, teamKey: request.teamKey }),
         });
       }
       return { request, emailSent };

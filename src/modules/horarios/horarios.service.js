@@ -6,7 +6,7 @@ import { normalizeWeekPayload } from "./domain/weekPayload.js";
 import { publishBlockers, weekWarnings } from "./domain/weekRules.js";
 import { diffSnapshotRows } from "./domain/snapshotDiff.js";
 import { sanitizeSegmentsForShifts } from "./domain/segments.js";
-import { TEAM_CAJEROS } from "./domain/teams.js";
+import { TEAM_CAJEROS, TEAM_MEAT, overtimeTeamKey } from "./domain/teams.js";
 import { TEAM_OVERTIME_HOURS, teamOvertimeMinutes } from "./domain/teamOvertime.js";
 
 const WRITER_ROLES = ["admin", "planner"];
@@ -68,7 +68,7 @@ const toSnapshotRow = (r) => {
  *   profilesRepo  findById (names of actors)
  *   snapshotsRepo create (migration 013): what was recommended, suggested and published, frozen on every publication.
  *                 Optional; a failure is logged and never blocks publishing.
- *   overtimeRepo  listByWeek(sedeId, weekStart) -> [{ hours, status }]. Optional (null = no approved overtime): the cashier team may
+ *   overtimeRepo  listByWeek(sedeId, weekStart) -> [{ hours, status, teamKey }]. Optional (null = no approved overtime): the cashier and meat teams may
  *                 not be published above 10 h + the approved overtime of the week. A read error propagates (fail closed).
  * The routes already filter roles and sedes; every use case re-checks sede access (and writes the role) so the service is safe on its own.
  */
@@ -137,19 +137,27 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
   }
 
   /**
-   * Cashier team overtime budget: 10 h + approved requests of the sede-week. The requests are read only when `minutes`
-   * exceeds the base 10 h, and a read error propagates (fail closed). Exactly at budget is allowed.
+   * Team overtime budget of the cashiers and the meat counter: 10 h + the approved requests of THAT team in the sede-week.
+   * Other teams have no budget. The requests are read only when `minutes` exceeds the base 10 h, and a read error propagates
+   * (fail closed). Exactly at budget is allowed.
    */
-  async function assertWithinOvertimeBudget(sedeId, weekStart, minutes) {
+  async function assertWithinOvertimeBudget(sedeId, weekStart, minutes, teamKey = TEAM_CAJEROS) {
+    const budgetTeam = overtimeTeamKey(teamKey);
+    if (!budgetTeam) return;
     const baseMinutes = TEAM_OVERTIME_HOURS * 60;
     if (minutes <= baseMinutes) return;
-    const requests = overtimeRepo ? await overtimeRepo.listByWeek(sedeId, weekStart) : [];
+    // Rows without a team (a repo that predates migration 018) are the cashiers' requests.
+    const requests = (overtimeRepo ? await overtimeRepo.listByWeek(sedeId, weekStart) : []).filter(
+      (r) => (overtimeTeamKey(r.teamKey ?? TEAM_CAJEROS) ?? r.teamKey) === budgetTeam,
+    );
     const approvedHours = requests.filter((r) => r.status === "APROBADA").reduce((sum, r) => sum + Number(r.hours || 0), 0);
     const budgetMinutes = baseMinutes + Math.round(approvedHours * 60);
     if (minutes <= budgetMinutes) return;
     const err = createHttpError(
       422,
-      "El equipo de cajeros supera las horas extra aprobadas para esta semana. Solicita las horas extra y espera la aprobación.",
+      budgetTeam === TEAM_MEAT
+        ? "El equipo de carnes supera las horas extra aprobadas para esta semana. Solicita las horas extra y espera la aprobación."
+        : "El equipo de cajeros supera las horas extra aprobadas para esta semana. Solicita las horas extra y espera la aprobación.",
       "OVERTIME_NOT_APPROVED",
     );
     err.details = {
@@ -349,14 +357,14 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
         }
       }
 
-      // Editing a published cashier week may not raise the team overtime above its budget. Already over: correcting down or
+      // Editing a published cashier or meat week may not raise the team overtime above its budget. Already over: correcting down or
       // leaving it equal stays possible. Drafts are never checked here (publishing is the gate).
       // A stale version skips it: saveWeek answers VERSION_CONFLICT, which is what the leader must solve first.
-      if (current?.state === "PUBLICADO" && teamKey === TEAM_CAJEROS && current.version === expectedVersion) {
+      if (current?.state === "PUBLICADO" && overtimeTeamKey(teamKey) && current.version === expectedVersion) {
         const storedRows = (await repo.listShifts(current.id)).map(toRuleRow);
         const after = [...storedRows.filter((r) => !cedulas.includes(r.cedula)), ...normalized.map(payloadRuleRow(sedeId))];
         const afterMinutes = teamOvertimeMinutes(after);
-        if (afterMinutes > teamOvertimeMinutes(storedRows)) await assertWithinOvertimeBudget(sedeId, weekStart, afterMinutes);
+        if (afterMinutes > teamOvertimeMinutes(storedRows)) await assertWithinOvertimeBudget(sedeId, weekStart, afterMinutes, teamKey);
       }
 
       // Only an already published week keeps a frozen split; the saved shifts are the truth the segments must fit.
@@ -408,7 +416,7 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
         throw err;
       }
 
-      if (teamKey === TEAM_CAJEROS) await assertWithinOvertimeBudget(sedeId, weekStart, teamOvertimeMinutes(stored));
+      if (overtimeTeamKey(teamKey)) await assertWithinOvertimeBudget(sedeId, weekStart, teamOvertimeMinutes(stored), teamKey);
 
       // Atomic with the state change (migration 014). Absent segments = the old publish, which also works without 014.
       const frozen = freezableSegments(storedRows.map(toShiftDto), segments, { sedeId, weekStart });

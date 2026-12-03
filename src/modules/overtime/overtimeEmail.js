@@ -52,16 +52,22 @@ function layout({ preheader, title, body }) {
   ].join("");
 }
 
+const TEAM_COPY = { CAJEROS: "equipo de cajas" };
+/** «equipo de cajas» / «equipo de carnes»: the team a request belongs to (cashiers when unknown). */
+const teamName = (teamKey) => TEAM_COPY[teamKey ?? "CAJEROS"] ?? "equipo de carnes";
+
 const hoursText = (hours) => `${Number(hours).toLocaleString("es-CO", { maximumFractionDigits: 1 })} h`;
 
 /** To the approvers: a leader asks for extra overtime hours. */
-export function requestEmail({ requester, sedeNombre, weekText, hours, motivo, link }) {
+export function requestEmail({ requester, sedeNombre, weekText, hours, motivo, link, teamKey = "CAJEROS" }) {
+  const team = teamName(teamKey);
   const title = `Solicitud de ${hoursText(hours)} extra`;
   const body = [
-    `<p style="margin:0 0 6px;font-size:15px;line-height:1.5;"><strong>${escapeHtml(requester)}</strong> solicita horas extra para el equipo de cajas, además de las 10 h semanales.</p>`,
+    `<p style="margin:0 0 6px;font-size:15px;line-height:1.5;"><strong>${escapeHtml(requester)}</strong> solicita horas extra para el ${escapeHtml(team)}, además de las 10 h semanales.</p>`,
     `<p style="margin:0 0 18px;">${pill("Pendiente de aprobación", "pending")}</p>`,
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 4px;">`,
     `<tr><td colspan="2" style="padding:0 0 12px;"><span style="font-size:36px;font-weight:bold;color:${VIOLET};">${escapeHtml(hoursText(hours))}</span> <span style="font-size:14px;color:${MUTED};">extra solicitadas</span></td></tr>`,
+    row("Equipo", team.replace("equipo de ", "").replace(/^./, (c) => c.toUpperCase())),
     row("Sede", sedeNombre),
     row("Semana", `del ${weekText}`),
     row("Solicitó", requester),
@@ -74,13 +80,14 @@ export function requestEmail({ requester, sedeNombre, weekText, hours, motivo, l
   ].join("");
   return {
     subject: `Solicitud de ${hoursText(hours)} extra · ${sedeNombre} · semana del ${weekText}`,
-    text: `${requester} solicita ${hoursText(hours)} extra para ${sedeNombre}, semana del ${weekText}. Motivo: ${motivo}. Revísala en ${link}`,
+    text: `${requester} solicita ${hoursText(hours)} extra para el ${team} de ${sedeNombre}, semana del ${weekText}. Motivo: ${motivo}. Revísala en ${link}`,
     html: layout({ preheader: `${requester} solicita ${hoursText(hours)} extra para ${sedeNombre}`, title, body }),
   };
 }
 
 /** To the leader: an approver decided their request. */
-export function decisionEmail({ approver, approved, sedeNombre, weekText, hours, comment }) {
+export function decisionEmail({ approver, approved, sedeNombre, weekText, hours, comment, teamKey = "CAJEROS" }) {
+  const team = teamName(teamKey);
   const verb = approved ? "aprobó" : "rechazó";
   const title = `Horas extra ${approved ? "aprobadas" : "rechazadas"}`;
   const body = [
@@ -88,13 +95,14 @@ export function decisionEmail({ approver, approved, sedeNombre, weekText, hours,
     `<p style="margin:0 0 18px;">${pill(approved ? "Aprobada" : "Rechazada", approved ? "approved" : "rejected")}</p>`,
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">`,
     row("Horas", hoursText(hours)),
+    row("Equipo", team.replace("equipo de ", "").replace(/^./, (c) => c.toUpperCase())),
     row("Sede", sedeNombre),
     row("Semana", `del ${weekText}`),
     `</table>`,
     comment
       ? `<div style="margin:18px 0 0;padding:14px 16px;background:${SOFT};border-left:4px solid ${VIOLET};border-radius:6px;"><div style="font-size:12px;font-weight:bold;color:${MUTED};text-transform:uppercase;letter-spacing:0.5px;margin-bottom:4px;">Comentario</div><div style="font-size:15px;line-height:1.5;color:${INK};">${escapeHtml(comment)}</div></div>`
       : "",
-    `<p style="margin:18px 0 8px;font-size:14px;line-height:1.5;color:${INK};">${approved ? "Ya puedes usar esas horas al armar el horario de esa semana: el programador las suma a las 10 h del equipo." : "La semana se queda con las 10 h extra semanales del equipo."}</p>`,
+    `<p style="margin:18px 0 8px;font-size:14px;line-height:1.5;color:${INK};">${approved ? `Ya puedes usar esas horas al armar el horario de esa semana: el programador las suma a las 10 h del ${escapeHtml(team)}.` : `La semana se queda con las 10 h extra semanales del ${escapeHtml(team)}.`}</p>`,
   ].join("");
   return {
     subject: `Horas extra ${approved ? "aprobadas" : "rechazadas"} · ${sedeNombre} · semana del ${weekText}`,

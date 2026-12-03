@@ -36,3 +36,18 @@ export const teamKeyForCargo = (cargo) => {
   const normalized = normalizeTeamKey(cargo);
   return normalized ? `CARGO:${normalized}` : TEAM_SIN_CARGO;
 };
+
+/** The meat counter team. Its cargo is spelled with and without the accent in the directory: both are ONE team. */
+export const TEAM_MEAT = "CARGO:AUXILIAR DE CÁRNICOS";
+
+const foldText = (text) => String(text ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim().toUpperCase();
+const MEAT_FOLDED = foldText(TEAM_MEAT);
+
+/**
+ * The teams under the weekly team overtime control (10 h + approved requests): the cashiers and the meat counter.
+ * Returns the canonical key (either spelling of the meat team maps to TEAM_MEAT) or null for any other team.
+ */
+export const overtimeTeamKey = (teamKey) => {
+  if (teamKey === TEAM_CAJEROS) return TEAM_CAJEROS;
+  return foldText(teamKey) === MEAT_FOLDED ? TEAM_MEAT : null;
+};
