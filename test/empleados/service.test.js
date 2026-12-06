@@ -14,6 +14,7 @@ const ALIASES = new Map([["centro", "s1"], ["norte", "s2"]]);
 const ADMIN = { role: "admin", sedeIds: null };
 const PLANNER_ALL = { role: "planner", sedeIds: null };
 const VIEWER_S1 = { role: "viewer", sedeIds: ["s1"] };
+const LEADER_S1 = { role: "planner", sedeIds: ["s1"] };
 const ced = (res) => res.data.map((r) => r.cedula);
 
 function setup({ ttlMs = 1000, rows = ROWS } = {}) {
@@ -244,4 +245,38 @@ test("alias repo reads sugerido_sede_aliases into a Map keyed by alias", async (
   assert.deepEqual(seen, [["sugerido_sede_aliases", "alias, sede_id"]]);
   const bad = { from: () => ({ select: async () => ({ data: null, error: new Error("x") }) }) };
   await assert.rejects(createSedeAliasRepo(bad).loadAliasMap());
+});
+
+test("alcance=todas widens the READ scope only for leaders: every sede, filters still work, default unchanged", async () => {
+  const { service } = setup();
+  assert.deepEqual(ced(await service.list(VIEWER_S1, {})), ["111111"]);
+  assert.deepEqual(ced(await service.list(LEADER_S1, { alcance: "todas" })), ["111111", "222222", "333333"]);
+  assert.deepEqual(ced(await service.list(LEADER_S1, { alcance: "todas", sede: "s2" })), ["222222"]);
+  assert.deepEqual(ced(await service.list(LEADER_S1, { alcance: "todas", q: "luis" })), ["222222"]);
+  await assert.rejects(service.list(VIEWER_S1, { sede: "s2" }), { statusCode: 403, code: "FORBIDDEN_SEDE" });
+  assert.deepEqual((await service.list(null, { alcance: "todas" })).data, [], "no access, no rows");
+  assert.deepEqual(ced(await service.list(VIEWER_S1, { alcance: "todas" })), ["111111"], "a viewer keeps its own sedes");
+});
+
+test("alcance=todas hides the operative restriction of people outside the caller's sedes", async () => {
+  const { service } = setup();
+  const own = (await service.list({ role: "planner", sedeIds: ["s2"] }, { alcance: "todas" })).data;
+  assert.equal(own.find((r) => r.cedula === "111111").restriccionOperativa, null, "another sede: hidden");
+  const mine = (await service.list(LEADER_S1, { alcance: "todas" })).data;
+  assert.equal(mine.find((r) => r.cedula === "111111").restriccionOperativa, "No cargar", "own sede: kept");
+  const admin = (await service.list({ role: "admin", sedeIds: null }, { alcance: "todas" })).data;
+  assert.equal(admin.find((r) => r.cedula === "111111").restriccionOperativa, "No cargar", "admin: kept");
+});
+
+test("alcance=todas hides the free-text reason of another sede's caja mark, keeps that the mark exists", async () => {
+  const service = createEmpleadosService({
+    client: { async fetchEmpleadosActivos() { return { data: ROWS, total: ROWS.length, actualizado: "2026-01-01T00:00:00.000Z" }; } },
+    aliasRepo: { async loadAliasMap() { return ALIASES; } },
+    exclusionsRepo: { async listActive() { return [{ cedula: "111111", kind: "exclude", motivo: "Tema de salud", createdBy: null, createdAt: "2026-11-01T00:00:00Z" }]; } },
+  });
+  const other = (await service.list({ role: "planner", sedeIds: ["s2"] }, { alcance: "todas" })).data.find((r) => r.cedula === "111111");
+  assert.equal(other.excluidoDeCaja, true);
+  assert.equal(other.exclusion.motivo, null, "another sede: reason hidden");
+  const own = (await service.list(LEADER_S1, { alcance: "todas" })).data.find((r) => r.cedula === "111111");
+  assert.equal(own.exclusion.motivo, "Tema de salud", "own sede: reason kept");
 });

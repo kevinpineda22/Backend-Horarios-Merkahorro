@@ -96,12 +96,16 @@ export function createEmpleadosService({
     };
   }
 
-  async function list(access, { sede, cargo, q, precontractuales = false } = {}) {
-    if (sede !== undefined && !canAccessSede(access, sede)) {
+  async function list(access, { sede, cargo, q, precontractuales = false, alcance } = {}) {
+    // alcance=todas is a read-only widening for store leaders (planner) and admins: they see every sede. Viewers keep their
+    // own scope. Write paths do not go through here.
+    const wide = alcance === "todas" && (access?.role === "planner" || access?.role === "admin");
+    if (!wide && sede !== undefined && !canAccessSede(access, sede)) {
       throw createHttpError(403, "No tienes acceso a esta sede.", "FORBIDDEN_SEDE");
     }
     const { rows, preRows, preAvailable, actualizado } = await getDirectory();
-    let data = filterForAccess(precontractuales ? [...rows, ...preRows] : rows, access);
+    const scoped = precontractuales ? [...rows, ...preRows] : rows;
+    let data = wide ? [...scoped] : filterForAccess(scoped, access);
     if (sede !== undefined) data = data.filter((row) => row.sedeId === sede);
     if (cargo) {
       const needle = fold(cargo);
@@ -124,12 +128,20 @@ export function createEmpleadosService({
           const mark = byCedula.get(row.cedula) ?? null;
           const exclusion = mark?.kind === "include" ? null : mark;
           const inclusion = mark?.kind === "include" ? mark : null;
+          // The widened view shows other sedes' people, never their operative (health) restriction nor the free-text
+          // reason another leader wrote for a caja mark: only that the mark exists, by whom and when.
+          const foreign = wide && !canAccessSede(access, row.sedeId);
+          const markDto = async (m) => {
+            const dto = await toExclusionDto(m, nameOf);
+            return dto && foreign ? { ...dto, motivo: null } : dto;
+          };
           return Object.freeze({
             ...row,
+            ...(foreign ? { restriccionOperativa: null } : {}),
             excluidoDeCaja: exclusion !== null,
-            exclusion: Object.freeze(await toExclusionDto(exclusion, nameOf)),
+            exclusion: Object.freeze(await markDto(exclusion)),
             incluidoEnCaja: inclusion !== null,
-            inclusion: Object.freeze(await toExclusionDto(inclusion, nameOf)),
+            inclusion: Object.freeze(await markDto(inclusion)),
           });
         }),
       ),

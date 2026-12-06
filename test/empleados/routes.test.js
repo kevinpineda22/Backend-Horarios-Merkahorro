@@ -11,10 +11,11 @@ const { createEmpleadosRouter } = await import("../../src/modules/empleados/empl
 const { createEmpleadosService } = await import("../../src/modules/empleados/empleados.service.js");
 const { createLazyTrazabilidadClient } = await import("../../src/modules/empleados/trazabilidad.client.js");
 
-const TOKENS = { "t-admin": "u-admin", "t-planner": "u-planner", "t-viewer": "u-viewer", "t-stranger": "u-none" };
+const TOKENS = { "t-admin": "u-admin", "t-planner": "u-planner", "t-leader": "u-leader", "t-viewer": "u-viewer", "t-stranger": "u-none" };
 const ACCESS = {
   "u-admin": { role: "admin", sede_ids: null },
   "u-planner": { role: "planner", sede_ids: null },
+  "u-leader": { role: "planner", sede_ids: ["s1"] },
   "u-viewer": { role: "viewer", sede_ids: ["s1"] },
 };
 const ROWS = [
@@ -100,6 +101,20 @@ test("query filters work and sede outside scope -> 403 FORBIDDEN_SEDE", () =>
     const denied = await call("?sede=s2", "t-viewer");
     assert.equal(denied.status, 403);
     assert.equal(denied.json.code, "FORBIDDEN_SEDE");
+  }));
+
+test("alcance=todas: a sede leader reads every sede, sede filter allowed; without it still 403; bad value -> 400", () =>
+  withApp({}, async ({ call }) => {
+    assert.equal((await call("?alcance=todas", "t-leader")).json.data.length, 3);
+    assert.deepEqual((await call("?alcance=todas&sede=s2", "t-leader")).json.data.map((r) => r.cedula), ["222222"]);
+    assert.equal((await call("?sede=s2", "t-leader")).status, 403);
+    assert.equal((await call("?alcance=otra", "t-leader")).status, 400);
+  }));
+
+test("alcance=todas does not widen a viewer: it keeps its own sedes", () =>
+  withApp({}, async ({ call }) => {
+    assert.deepEqual((await call("?alcance=todas", "t-viewer")).json.data.map((r) => r.cedula), ["111111"]);
+    assert.equal((await call("?alcance=todas&sede=s2", "t-viewer")).status, 403);
   }));
 
 test("invalid query -> 400", () =>
