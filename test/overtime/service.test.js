@@ -63,8 +63,8 @@ test("parseApprovers: comma list, trimmed, lowercase, deduplicated; default when
 
 test("me: whether the caller approves (by e-mail, any case)", async () => {
   const { service } = setup();
-  assert.deepEqual(await service.me(RAMIRO), { isApprover: true, canView: true });
-  assert.deepEqual(await service.me(OTHER), { isApprover: false, canView: false });
+  assert.deepEqual(await service.me(RAMIRO), { isApprover: true, canView: true, isAdmin: false });
+  assert.deepEqual(await service.me(OTHER), { isApprover: false, canView: false, isAdmin: false });
 });
 
 // ---------------------------------------------------------------- request
@@ -151,8 +151,8 @@ test("decide: an approver never decides their own request (the other approver do
 
 test("an approver's address that is not confirmed does not approve", async () => {
   const { service } = setup();
-  assert.deepEqual(await service.me({ ...ANNY, emailConfirmed: false }), { isApprover: false, canView: false });
-  assert.deepEqual(await service.me({ ...ANNY, emailConfirmed: true }), { isApprover: true, canView: true });
+  assert.deepEqual(await service.me({ ...ANNY, emailConfirmed: false }), { isApprover: false, canView: false, isAdmin: false });
+  assert.deepEqual(await service.me({ ...ANNY, emailConfirmed: true }), { isApprover: true, canView: true, isAdmin: false });
 });
 
 // ---------------------------------------------------------------- branded e-mails
@@ -185,8 +185,8 @@ test("decision e-mail: approved is a violet pill, rejected grey; never green; th
 test("scheduler admins see Autorizaciones (read only); planners do not; only approvers decide", async () => {
   const { service } = setup();
   await service.request(planner, PLANNER, "copacabana", WEEK, { hours: 5, motivo: "x" });
-  assert.deepEqual(await service.me(KEVIN), { isApprover: false, canView: true });
-  assert.deepEqual(await service.me(PLANNER), { isApprover: false, canView: false });
+  assert.deepEqual(await service.me(KEVIN), { isApprover: false, canView: true, isAdmin: true });
+  assert.deepEqual(await service.me(PLANNER), { isApprover: false, canView: false, isAdmin: false });
   assert.equal((await service.listForApprovers(KEVIN, { status: "PENDIENTE" })).length, 1);
   await assert.rejects(service.listForApprovers(PLANNER, { status: "PENDIENTE" }), code(403, "NOT_AN_APPROVER"));
   const [item] = await service.listForApprovers(ANNY, { status: "PENDIENTE" });

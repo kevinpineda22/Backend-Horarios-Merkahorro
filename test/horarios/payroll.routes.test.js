@@ -63,13 +63,13 @@ test("403 for users without an access row and for viewers (payroll is sensitive)
     assert.equal(service.calls.length, 0);
   }));
 
-test("a planner asking for another sede gets 403 FORBIDDEN_SEDE before the service runs", () =>
+test("a sede leader (planner) is denied the report, even for their own sede", () =>
   withApp(async ({ call, service }) => {
-    const res = await call(`${Q}&sedeId=bello`, "t-planner");
-    assert.equal(res.status, 403);
-    assert.equal(res.json.code, "FORBIDDEN_SEDE");
+    for (const path of [Q, `${Q}&sedeId=copacabana`, "/report"]) {
+      const res = await call(path, "t-planner");
+      assert.deepEqual([res.status, res.json.code], [403, "FORBIDDEN_ROLE"]);
+    }
     assert.equal(service.calls.length, 0);
-    assert.equal((await call(`${Q}&sedeId=copacabana`, "t-planner")).status, 200);
   }));
 
 test("an empty sedeId is rejected with 400 VALIDATION_ERROR", () =>
@@ -79,14 +79,14 @@ test("an empty sedeId is rejected with 400 VALIDATION_ERROR", () =>
     assert.equal(res.json.code, "VALIDATION_ERROR");
   }));
 
-test("admin and planner get 200 and the service receives their access and the parsed query", () =>
+test("admin gets 200 and the service receives their access and the parsed query", () =>
   withApp(async ({ call, service }) => {
     const admin = await call(Q, "t-admin");
     assert.equal(admin.status, 200);
     assert.equal(admin.json.source, "live");
     assert.deepEqual(service.calls[0], [{ role: "admin", sedeIds: null }, { from: "2026-10-26", to: "2026-11-08" }]);
-    assert.equal((await call("/report", "t-planner")).status, 200);
-    assert.deepEqual(service.calls[1], [{ role: "planner", sedeIds: ["copacabana"] }, {}]);
+    assert.equal((await call("/report", "t-admin")).status, 200);
+    assert.deepEqual(service.calls[1], [{ role: "admin", sedeIds: null }, {}]);
   }));
 
 test("service errors keep their status and stable code (PAYROLL_PERIOD_INVALID -> 400)", () =>

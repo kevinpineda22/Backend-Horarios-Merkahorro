@@ -82,8 +82,7 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
 
   // Who may LOOK at Autorizaciones: the approvers and the scheduler admins (sugerido_access role admin, which super
   // admins get). Deciding stays with the approvers only.
-  async function canView(user) {
-    if (isApprover(user)) return true;
+  async function isSchedulerAdmin(user) {
     if (!accessRepo || !user?.id) return false;
     try {
       const row = await accessRepo.findByUserId(user.id);
@@ -93,9 +92,15 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
     }
   }
 
+  async function canView(user) {
+    return isApprover(user) || (await isSchedulerAdmin(user));
+  }
+
   return {
+    /** isAdmin also gates "Reporte a nómina" in the menu (the payroll API only serves admins). */
     async me(user) {
-      return { isApprover: isApprover(user), canView: await canView(user) };
+      const isAdmin = await isSchedulerAdmin(user);
+      return { isApprover: isApprover(user), canView: isApprover(user) || isAdmin, isAdmin };
     },
 
     /** A leader (admin / planner of the sede) asks for extra overtime hours for one sede-week. */

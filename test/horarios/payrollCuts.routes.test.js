@@ -69,7 +69,7 @@ test("401 without a token on every cut route", () =>
     assert.equal(service.calls.length, 0);
   }));
 
-test("viewers are denied everywhere; planners can read but not save or void", () =>
+test("viewers and planners are denied everywhere", () =>
   withApp(async ({ call, service }) => {
     assert.equal((await call("GET", "/cuts", "t-viewer")).status, 403);
     assert.equal((await call("GET", "/cuts/7", "t-viewer")).status, 403);
@@ -78,9 +78,9 @@ test("viewers are denied everywhere; planners can read but not save or void", ()
     assert.deepEqual([save.status, save.json.code], [403, "FORBIDDEN_ROLE"]);
     const voided = await call("POST", "/cuts/7/void", "t-planner", {});
     assert.deepEqual([voided.status, voided.json.code], [403, "FORBIDDEN_ROLE"]);
+    assert.equal((await call("GET", "/cuts", "t-planner")).status, 403);
+    assert.equal((await call("GET", "/cuts/7", "t-planner")).status, 403);
     assert.equal(service.calls.length, 0);
-    assert.equal((await call("GET", "/cuts", "t-planner")).status, 200);
-    assert.equal((await call("GET", "/cuts/7", "t-planner")).status, 200);
   }));
 
 test("GET /cuts forwards the access and the validated limit", () =>
@@ -98,14 +98,12 @@ test("GET /cuts forwards the access and the validated limit", () =>
     assert.equal(service.calls.length, 2);
   }));
 
-test("GET /cuts/:id validates the id, scopes sedeId for planners and forwards a numeric id", () =>
+test("GET /cuts/:id validates the id, forwards sedeId and a numeric id", () =>
   withApp(async ({ call, service }) => {
     assert.equal((await call("GET", "/cuts/7", "t-admin")).status, 200);
     assert.deepEqual(service.calls[0], ["getCut", { role: "admin", sedeIds: null }, 7, {}]);
-    assert.equal((await call("GET", "/cuts/7?sedeId=copacabana", "t-planner")).status, 200);
-    assert.deepEqual(service.calls[1], ["getCut", { role: "planner", sedeIds: ["copacabana"] }, 7, { sedeId: "copacabana" }]);
-    const foreign = await call("GET", "/cuts/7?sedeId=bello", "t-planner");
-    assert.deepEqual([foreign.status, foreign.json.code], [403, "FORBIDDEN_SEDE"]);
+    assert.equal((await call("GET", "/cuts/7?sedeId=copacabana", "t-admin")).status, 200);
+    assert.deepEqual(service.calls[1], ["getCut", { role: "admin", sedeIds: null }, 7, { sedeId: "copacabana" }]);
     for (const bad of ["abc", "0", "-1", "1.5"]) {
       assert.equal((await call("GET", `/cuts/${bad}`, "t-admin")).status, 400, bad);
     }
