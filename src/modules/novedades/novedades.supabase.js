@@ -52,7 +52,7 @@ export function createNovedadesRepo(client) {
      * whose range overlaps [desde, hasta]. NO user/sede scoping (null-sede rows included).
      * Paged so a busy week is never silently truncated by the API row cap.
      */
-    async listActiveOverlapping({ desde, hasta, tipos, pageSize = 1000, maxPages = 50 }) {
+    async listActiveOverlapping({ desde, hasta, tipos, withDetalles = false, pageSize = 1000, maxPages = 50 }) {
       if (!Array.isArray(tipos)) throw new Error("tipos must be an array");
       if (tipos.length === 0) return [];
       const rows = [];
@@ -64,7 +64,7 @@ export function createNovedadesRepo(client) {
         const page = unwrap(
           await client
             .from(TABLE)
-            .select("id, cedula, tipo, subtipo, fecha_inicio, fecha_fin, anulada")
+            .select(`id, cedula, tipo, subtipo, fecha_inicio, fecha_fin, anulada${withDetalles ? ", detalles" : ""}`)
             .eq("anulada", false)
             .lte("fecha_inicio", hasta)
             .gte("fecha_fin", desde)

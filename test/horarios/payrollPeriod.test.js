@@ -7,12 +7,14 @@ import {
   defaultPeriod,
 } from "../../src/modules/horarios/domain/payrollPeriod.js";
 
-test("a period is valid only as 1 or 2 whole Monday-Sunday weeks", () => {
+test("a period is valid as 1 to 8 whole Monday-Sunday weeks", () => {
   assert.equal(periodError("2026-08-31", "2026-09-06"), null);
   assert.equal(periodError("2026-08-31", "2026-09-13"), null);
+  assert.equal(periodError("2026-08-31", "2026-09-20"), null, "three weeks");
+  assert.equal(periodError("2026-08-31", "2026-10-25"), null, "eight weeks");
+  assert.ok(periodError("2026-08-31", "2026-11-01"), "nine weeks");
   assert.ok(periodError("2026-09-01", "2026-09-07"), "starts on Tuesday");
   assert.ok(periodError("2026-08-31", "2026-09-05"), "ends on Saturday");
-  assert.ok(periodError("2026-08-31", "2026-09-20"), "three weeks");
   assert.ok(periodError("2026-09-13", "2026-08-31"), "reversed");
   assert.ok(periodError("2026-02-30", "2026-03-08"), "impossible date");
   assert.ok(periodError("nope", "2026-09-06"));

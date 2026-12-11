@@ -1,6 +1,7 @@
 import { addDays, diffDays } from "../../sugerido/domain/dates.js";
 import { spanMinutes } from "./weekPayload.js";
 import { workedIntervals } from "./weekRules.js";
+import { weekBlockedIntervals } from "./payrollAbsences.js";
 
 /**
  * Payroll novelties engine (pure). Port of the old scheduler's labor-engine.calculateWeek and
@@ -13,7 +14,8 @@ import { workedIntervals } from "./weekRules.js";
 export const NIGHT_START_MINUTE = 19 * 60;
 export const NIGHT_END_MINUTE = 6 * 60;
 export const ORDINARY_WEEK_MINUTES = 42 * 60;
-export const PAYROLL_ENGINE_VERSION = "1";
+// 2: work scheduled during a novedad (incapacidad, vacaciones, permiso...) is not counted (payrollAbsences.js).
+export const PAYROLL_ENGINE_VERSION = "2";
 
 const DAY = 1440;
 const WEEK = 7 * DAY;
@@ -24,9 +26,14 @@ export const roundHours = (value) => Math.round((Number(value || 0) + Number.EPS
 /**
  * Classifies every worked minute of the Monday-Sunday week starting at `weekStart`.
  * `holidays` is an injected Set of 'YYYY-MM-DD' dates. Overlapping minutes count once.
+ * `blocked` are week-relative [from, to) minute intervals of a novedad: scheduled minutes inside them are not worked;
+ * they are counted per day in `absentByDay` instead.
  */
-export function weekMinuteBuckets(rows, weekStart, holidays) {
+export function weekMinuteBuckets(rows, weekStart, holidays, blocked = []) {
   const occupied = new Uint8Array(WEEK);
+  const absent = new Uint8Array(WEEK);
+  for (const [from, to] of blocked) for (let m = Math.max(0, from); m < Math.min(WEEK, to); m += 1) absent[m] = 1;
+  const absentByDay = [0, 0, 0, 0, 0, 0, 0];
   let hasOverlap = false;
   for (const row of rows) {
     if (row.tipo !== "TRABAJO" || !row.startTime || !row.endTime) continue;
@@ -35,7 +42,10 @@ export function weekMinuteBuckets(rows, weekStart, holidays) {
     for (const [from, to] of workedIntervals({ ...row, breakMinutes }, weekStart)) {
       for (let m = from; m < to; m += 1) {
         if (occupied[m]) hasOverlap = true;
-        else occupied[m] = 1;
+        else {
+          occupied[m] = 1;
+          if (absent[m]) absentByDay[Math.floor(m / DAY)] += 1;
+        }
       }
     }
   }
@@ -51,10 +61,12 @@ export function weekMinuteBuckets(rows, weekStart, holidays) {
     festive: 0,
     sundayFestive: 0,
     hasOverlap,
+    absent: absentByDay.reduce((a, b) => a + b, 0),
+    absentByDay,
   };
   let count = 0;
   for (let m = 0; m < WEEK; m += 1) {
-    if (!occupied[m]) continue;
+    if (!occupied[m] || absent[m]) continue;
     count += 1;
     const day = Math.floor(m / DAY);
     const mod = m % DAY;
@@ -83,23 +95,32 @@ export function weekNovelties(buckets, weekStart) {
     dominicales: roundHours(hours(buckets.sunday)),
     festivos: roundHours(hours(buckets.festive)),
     sundayFestiveHours: hours(buckets.sundayFestive),
+    absentHours: roundHours(hours(buckets.absent ?? 0)),
     hasOverlap: buckets.hasOverlap,
   };
 }
 
-const TOTAL_KEYS = ["workedHours", "extras", "nocturnas", "dominicales", "festivos", "sundayFestiveHours"];
+const TOTAL_KEYS = ["workedHours", "extras", "nocturnas", "dominicales", "festivos", "sundayFestiveHours", "absentHours"];
 
-/** One employee over a cut of whole weeks [from, to] (from = Monday, to = Sunday). */
-export function employeeNovelties(rows, from, to, holidays) {
+/**
+ * One employee over a cut of whole weeks [from, to] (from = Monday, to = Sunday). `absences` are the person's novedad
+ * blocks (payrollAbsences.js). `absentDays` lists every date with scheduled minutes that were not counted.
+ */
+export function employeeNovelties(rows, from, to, holidays, absences = []) {
   const weeks = [];
+  const absentDays = [];
   for (let start = from; diffDays(to, start) >= 6; start = addDays(start, 7)) {
-    weeks.push(weekNovelties(weekMinuteBuckets(rows, start, holidays), start));
+    const buckets = weekMinuteBuckets(rows, start, holidays, weekBlockedIntervals(absences, start));
+    buckets.absentByDay.forEach((minutes, day) => {
+      if (minutes > 0) absentDays.push({ fecha: addDays(start, day), hours: hours(minutes) });
+    });
+    weeks.push(weekNovelties(buckets, start));
   }
   const totals = {};
   for (const key of TOTAL_KEYS) {
     totals[key] = roundHours(weeks.reduce((acc, w) => acc + w[key], 0));
   }
-  return { weeks, totals };
+  return { weeks, totals, absentDays };
 }
 
 /** The 20 SIESA novelty columns, verbatim from the old export (checked by the parity fixture). */

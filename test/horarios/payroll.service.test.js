@@ -72,12 +72,12 @@ const rejects = (p, status, code) =>
   assert.rejects(p, (e) => (assert.equal(e.statusCode, status), assert.equal(e.code, code), true));
 const warn = (r, code) => r.warnings.find((w) => w.code === code);
 
-test("rejects periods that are not 1 or 2 whole Monday-Sunday weeks with PAYROLL_PERIOD_INVALID", async () => {
+test("rejects periods that are not 1 to 8 whole Monday-Sunday weeks with PAYROLL_PERIOD_INVALID", async () => {
   const { service } = build();
   for (const q of [
     { from: "2026-10-27", to: "2026-11-09" },
     { from: FROM, to: "2026-11-07" },
-    { from: FROM, to: "2026-11-15" },
+    { from: FROM, to: "2027-01-03" },
     { from: FROM, to: undefined },
     { from: "garbage", to: TO },
   ]) await rejects(service.report(ADMIN, q), 400, "PAYROLL_PERIOD_INVALID");
@@ -207,7 +207,7 @@ test("zero-hour directory employees are listed with 0.00 and never exported", as
   assert.equal(r.rows.length, 1);
   const row = r.rows[0];
   assert.deepEqual([row.nombre, row.sedeId, row.siesaCode, row.branchSource], ["Zoe", "copacabana", "003", "directory"]);
-  assert.deepEqual(row.totals, { workedHours: 0, extras: 0, nocturnas: 0, dominicales: 0, festivos: 0, sundayFestiveHours: 0 });
+  assert.deepEqual(row.totals, { workedHours: 0, extras: 0, nocturnas: 0, dominicales: 0, festivos: 0, sundayFestiveHours: 0, absentHours: 0 });
   assert.equal(r.totals.employees, 1);
   assert.deepEqual(r.siesa.rows, []);
 });
@@ -448,7 +448,9 @@ test("licences: paid hours and unpaid days per person, read once for the period,
     licencias: [licRow("111", "Remunerada", "2026-10-26", "2026-10-27"), licRow("222", "No remunerada", "2026-11-02", "2026-11-04")],
   });
   const r = await report(service);
-  assert.deepEqual(calls.licencias, [{ desde: FROM, hasta: TO, tipos: ["Licencias"] }]);
+  assert.deepEqual(calls.licencias, [
+    { desde: FROM, hasta: TO, tipos: ["Incapacidades", "Vacaciones", "Licencias", "Día de la Familia", "Permisos", "Permisos académicos"], withDetalles: true },
+  ]);
   const by = Object.fromEntries(r.rows.map((x) => [x.cedula, x.licencias]));
   assert.deepEqual(by["111"], { licenciaRemuneradaHoras: 14, licenciaNoRemuneradaDias: 0 });
   assert.deepEqual(by["222"], { licenciaRemuneradaHoras: 0, licenciaNoRemuneradaDias: 3 });
@@ -492,4 +494,57 @@ test("SEDE_WEEK_WITHOUT_SCHEDULE: a sede-week with ANY team schedule (draft or p
   ];
   const { service } = build({ schedules, sedes: [CAT[0]] });
   assert.equal(warn(await report(service), "SEDE_WEEK_WITHOUT_SCHEDULE"), undefined);
+});
+
+// ------------------------------------------------------------------ novedades discount scheduled work
+const novRow = (cedula, tipo, fecha_inicio, fecha_fin, subtipo = null) => ({ id: cedula + tipo + fecha_inicio, cedula, tipo, subtipo, fecha_inicio, fecha_fin, anulada: false });
+
+test("work left on the schedule during an incapacidad is not paid and is listed in SHIFT_ON_ABSENCE", async () => {
+  const shifts = [sh("111", "copacabana", "2026-11-01", "08:00", "14:00"), sh("111", "copacabana", "2026-11-03", "08:00", "14:00")];
+  const { service } = build({
+    shifts,
+    directory: [emp("111", "copacabana", "Ana")],
+    licencias: [novRow("111", "Incapacidades", "2026-11-01", "2026-11-01", "Enfermedad general")],
+  });
+  const r = await report(service);
+  const row = r.rows.find((x) => x.cedula === "111");
+  assert.equal(row.totals.workedHours, 6);
+  assert.equal(row.totals.dominicales, 0, "the Sunday she was sick is not paid as dominical");
+  assert.equal(row.totals.absentHours, 6);
+  assert.deepEqual(warn(r, "SHIFT_ON_ABSENCE").items, [
+    { cedula: "111", nombre: "Ana", sedeId: "copacabana", fecha: "2026-11-01", hours: 6, tipo: "Incapacidades", subtipo: "Enfermedad general" },
+  ]);
+  assert.ok(!r.siesa.rows.some((t) => t[2] === 103), "no Sunday concept exported");
+});
+
+test("a planner only sees SHIFT_ON_ABSENCE items of their sedes", async () => {
+  const { service } = build({
+    shifts: [sh("111", "copacabana", "2026-11-03", "08:00", "14:00"), sh("222", "bello", "2026-11-03", "08:00", "14:00")],
+    directory: [emp("111", "copacabana"), emp("222", "bello")],
+    licencias: [novRow("111", "Vacaciones", "2026-11-03", "2026-11-03"), novRow("222", "Vacaciones", "2026-11-03", "2026-11-03")],
+  });
+  const r = await report(service, PLANNER);
+  assert.deepEqual(warn(r, "SHIFT_ON_ABSENCE").items.map((i) => i.cedula), ["111"]);
+});
+
+test("CASHIERS_WITHOUT_SHIFTS lists SIESA cashiers with no published shift, saying whether they are 'Solo surtidor'", async () => {
+  const cashier = (cedula, over = {}) => ({ ...emp(cedula, "copacabana", `N${cedula}`), cargo: "CAJERO (A)", activo: true, ...over });
+  const { service } = build({
+    shifts: [sh("111", "copacabana", "2026-11-03", "08:00", "14:00")],
+    directory: [
+      cashier("111"), // scheduled
+      cashier("222", { excluidoDeCaja: true }), // Solo surtidor
+      cashier("333"), // forgotten
+      { ...emp("444", "copacabana"), cargo: "AUXILIAR DE FRUVER", activo: true, incluidoEnCaja: true }, // Programar en caja
+      { ...emp("555", "copacabana"), cargo: "AUXILIAR DE FRUVER", activo: true }, // not a cashier
+      cashier("666"), // on vacation the whole period
+    ],
+    licencias: [novRow("666", "Vacaciones", "2026-10-20", "2026-11-20")],
+  });
+  const r = await report(service);
+  assert.deepEqual(
+    warn(r, "CASHIERS_WITHOUT_SHIFTS").items.map((i) => [i.cedula, i.reason]),
+    [["222", "SOLO_SURTIDOR"], ["333", "SIN_TURNOS"], ["444", "SIN_TURNOS"]],
+  );
+  assert.equal(r.rows[0].cashier, undefined, "internal flags never reach the response");
 });

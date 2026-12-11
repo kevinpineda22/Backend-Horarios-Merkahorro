@@ -172,7 +172,7 @@ test("saveCut is admin only", async () => {
   assert.equal(calls.save.length, 0);
 });
 
-test("saveCut rejects a period that is not 1 or 2 whole weeks with 400 and reads nothing", async () => {
+test("saveCut rejects a period that is not 1 to 8 whole weeks with 400 and reads nothing", async () => {
   const { service, calls } = build(WORKED);
   await rejects(service.saveCut(ADMIN, USER, { from: "2026-10-27", to: TO, fingerprint: "x" }), 400, "PAYROLL_PERIOD_INVALID");
   assert.equal(calls.shifts, 0);
@@ -229,7 +229,7 @@ test("saveCut recomputes on the server and stores a full snapshot incl. zero-hou
   assert.equal(calls.save.length, 1);
   const { from, to, actor, snapshot } = calls.save[0];
   assert.deepEqual([from, to, actor], [FROM, TO, USER.id]);
-  assert.equal(snapshot.engineVersion, "1");
+  assert.equal(snapshot.engineVersion, "2");
   assert.deepEqual(snapshot.sundays, ["2026-11-01", "2026-11-08"]);
   assert.deepEqual(snapshot.holidays, [{ fecha: "2026-11-02", nombre: "Todos los Santos" }]);
 

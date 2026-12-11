@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import { teamLabel } from "./domain/teams.js";
 import { licenciaSummary } from "./domain/payrollLicencias.js";
+import { PAYROLL_ABSENCE_TYPES, absenceBlocksByCedula } from "./domain/payrollAbsences.js";
+import { isCashierCargo } from "../sugerido/repositories/staff.port.js";
 import { createHttpError } from "../../shared/http/HttpError.js";
 import { canAccessSede } from "../../shared/http/authorize.js";
 import { getHoliday } from "../sugerido/domain/calendar.js";
 import { addDays, bogotaToday, diffDays, isoDow, mondayOf } from "../sugerido/domain/dates.js";
-import { defaultPeriod, periodError, periodWeeks } from "./domain/payrollPeriod.js";
+import { MAX_PERIOD_WEEKS, defaultPeriod, periodError, periodWeeks } from "./domain/payrollPeriod.js";
 import {
   PAYROLL_ENGINE_VERSION,
   SIESA_HEADERS,
@@ -159,7 +161,7 @@ export function createPayrollService({
   repo,
   empleadosService,
   profilesRepo,
-  novedadesRepo = null, // optional: licences (Remunerada / No remunerada) shown to nómina next to the concepts
+  novedadesRepo = null, // optional: novedades discount work scheduled during an absence; licences are shown to nómina
   getHolidayFn = getHoliday,
   now = () => new Date(),
 }) {
@@ -170,7 +172,11 @@ export function createPayrollService({
   }
 
   const invalidPeriod = () =>
-    createHttpError(400, "El corte debe ser de 1 o 2 semanas completas, de lunes a domingo.", "PAYROLL_PERIOD_INVALID");
+    createHttpError(
+      400,
+      `El periodo debe ser de 1 a ${MAX_PERIOD_WEEKS} semanas completas, de lunes a domingo.`,
+      "PAYROLL_PERIOD_INVALID",
+    );
 
   // Stored cuts as API objects. Names are cosmetic: a failing profile lookup leaves the name null.
   async function presentCuts(rows) {
@@ -220,20 +226,22 @@ export function createPayrollService({
     }
   }
 
-  // Licences of the period by cedula. A failure never breaks the report: the rows get zeros and a warning.
-  async function loadLicencias(from, to) {
-    if (!novedadesRepo) return { byCedula: new Map(), available: true };
+  // Novedades of the period: licences by cedula (shown to nómina) and the absence blocks that discount scheduled work.
+  // A failure never breaks the report: nothing is discounted, licences are zero, and a warning says so.
+  async function loadNovedades(from, to) {
+    const empty = { licencias: new Map(), blocks: new Map() };
+    if (!novedadesRepo) return { ...empty, available: true };
     try {
-      const rows = await novedadesRepo.listActiveOverlapping({ desde: from, hasta: to, tipos: ["Licencias"] });
-      const byCedula = new Map();
-      for (const r of rows) {
-        if (!byCedula.has(r.cedula)) byCedula.set(r.cedula, []);
-        byCedula.get(r.cedula).push({ subtipo: r.subtipo ?? null, fechaInicio: r.fecha_inicio, fechaFin: r.fecha_fin });
+      const rows = await novedadesRepo.listActiveOverlapping({ desde: from, hasta: to, tipos: [...PAYROLL_ABSENCE_TYPES], withDetalles: true });
+      const licencias = new Map();
+      for (const r of rows.filter((x) => x.tipo === "Licencias")) {
+        if (!licencias.has(r.cedula)) licencias.set(r.cedula, []);
+        licencias.get(r.cedula).push({ subtipo: r.subtipo ?? null, fechaInicio: r.fecha_inicio, fechaFin: r.fecha_fin });
       }
-      return { byCedula, available: true };
+      return { licencias, blocks: absenceBlocksByCedula(rows, from, to), available: true };
     } catch (err) {
-      console.error("[payroll] licences unavailable:", err?.message);
-      return { byCedula: new Map(), available: false };
+      console.error("[payroll] novedades unavailable:", err?.message);
+      return { ...empty, available: false };
     }
   }
 
@@ -245,7 +253,7 @@ export function createPayrollService({
   const weeks = periodWeeks(from, to);
   const { sedeId } = query;
 
-  const [shiftRows, draftShifts, schedules, sedes, directory, paidCut, licenciasLoad] = await Promise.all([
+  const [shiftRows, draftShifts, schedules, sedes, directory, paidCut, novedades] = await Promise.all([
     // Published schedules only (the repo filters in the database); the day before `from` covers midnight spill.
     repo.listShiftsInRange({ from: addDays(from, -1), to }),
     repo.listDraftWorkShifts ? repo.listDraftWorkShifts({ from, to }) : [],
@@ -253,7 +261,7 @@ export function createPayrollService({
     repo.listSedes(),
     loadDirectory(),
     repo.findPaidCutOverlapping ? repo.findPaidCutOverlapping(from, to) : null,
-    loadLicencias(from, to),
+    loadNovedades(from, to),
   ]);
 
   const holidays = buildHolidaySet(from, to, getHolidayFn);
@@ -268,19 +276,33 @@ export function createPayrollService({
   }
 
   const all = [];
+  const absences = []; // SHIFT_ON_ABSENCE items (every sede; scoped below)
   const universe = new Set([...shiftsByCedula.keys(), ...directory.byCedula.keys()]);
   for (const cedula of universe) {
     const shifts = shiftsByCedula.get(cedula) ?? [];
     const person = directory.byCedula.get(cedula) ?? null;
-    const { weeks: weekData, totals } = employeeNovelties(shifts.map(toRuleRow), from, to, holidays.set);
-    if (!person && totals.workedHours === 0) continue; // only rest rows and unknown: nothing to report
-    const workedDates = new Set(shifts.filter((s) => s.tipo === "TRABAJO" && s.fecha >= from && s.fecha <= to).map((s) => s.fecha));
-    const licencias = licenciaSummary({ licencias: licenciasLoad.byCedula.get(cedula) ?? [], weeks: weekData, workedDates, from, to });
+    const blocks = novedades.blocks.get(cedula) ?? [];
+    const { weeks: weekData, totals, absentDays } = employeeNovelties(shifts.map(toRuleRow), from, to, holidays.set, blocks);
+    if (!person && totals.workedHours === 0 && absentDays.length === 0) continue; // only rest rows and unknown: nothing to report
+    // A day off for a whole-day novedad is not a worked day, even if a shift was left on it.
+    const wholeDayOff = new Set(blocks.filter((b) => b.start === 0 && b.end === 1440).map((b) => b.fecha));
+    const workedDates = new Set(
+      shifts.filter((s) => s.tipo === "TRABAJO" && s.fecha >= from && s.fecha <= to && !wholeDayOff.has(s.fecha)).map((s) => s.fecha),
+    );
+    const licencias = licenciaSummary({ licencias: novedades.licencias.get(cedula) ?? [], weeks: weekData, workedDates, from, to });
 
     const last = shifts
       .filter((s) => s.tipo === "TRABAJO" && s.fecha >= from && s.fecha <= to)
       .sort(compareLast)[0];
     // W5: shift snapshot -> sede catalog of that shift -> catalog of the directory sede.
+    for (const day of absentDays) {
+      const block = blocks.find((b) => b.fecha === day.fecha);
+      // The sede of that day's shift; a night shift from the day before; else the person's last sede of the period.
+      const work = (fecha) => shifts.find((s) => s.fecha === fecha && s.tipo === "TRABAJO")?.sede_id;
+      const sedeOfDay = work(day.fecha) ?? work(addDays(day.fecha, -1)) ?? last?.sede_id ?? person?.sedeId ?? null;
+      absences.push({ cedula, nombre: person?.nombre || null, sedeId: sedeOfDay, fecha: day.fecha, hours: day.hours, tipo: block?.tipo ?? null, subtipo: block?.subtipo ?? null });
+    }
+
     let siesaCode = null;
     let branchSource = null;
     if (last?.siesa_code) [siesaCode, branchSource] = [last.siesa_code, "shift"];
@@ -295,6 +317,10 @@ export function createPayrollService({
       siesaCode,
       branchSource,
       inDirectory: directory.available ? Boolean(person) : null,
+      hasShifts: shifts.some((s) => s.fecha >= from && s.fecha <= to),
+      cashier: Boolean(person) && person.activo !== false && (person.incluidoEnCaja === true || isCashierCargo(person.cargo)),
+      soloSurtidor: person?.excluidoDeCaja === true && person?.incluidoEnCaja !== true,
+      fullyAbsent: diffDays(to, from) + 1 === new Set(blocks.filter((b) => b.start === 0 && b.end === 1440).map((b) => b.fecha)).size,
       weeks: weekData,
       totals,
       licencias,
@@ -342,12 +368,24 @@ export function createPayrollService({
   if (notInDirectory.length) push("NOT_IN_DIRECTORY", { cedulas: notInDirectory });
   const missingBranch = exportable.filter((r) => !r.siesaCode).map((r) => r.cedula);
   if (missingBranch.length) push("MISSING_BRANCH", { cedulas: missingBranch });
+  // Work left on the schedule during a novedad: not paid as worked time. The leader should fix the schedule.
+  const onAbsence = absences
+    .filter((a) => canAccessSede(access, a.sedeId) && (sedeId === undefined || a.sedeId === sedeId))
+    .sort((a, b) => byText(a.fecha, b.fecha) || byText(a.cedula, b.cedula));
+  if (onAbsence.length) push("SHIFT_ON_ABSENCE", { items: onAbsence });
+  // Cashiers in SIESA (or marked "Programar en caja") without any published shift in the period: whatever they worked
+  // is NOT in this report, so nómina must take their surcharges from another source.
+  const scheduledSedes = new Set(schedules.map((s) => s.sede_id));
+  const unscheduledCashiers = rows
+    .filter((r) => r.cashier && !r.hasShifts && !r.fullyAbsent && scheduledSedes.has(r.sedeId))
+    .map((r) => ({ cedula: r.cedula, nombre: r.nombre, cargo: r.cargo, sedeId: r.sedeId, reason: r.soloSurtidor ? "SOLO_SURTIDOR" : "SIN_TURNOS" }));
+  if (unscheduledCashiers.length) push("CASHIERS_WITHOUT_SHIFTS", { items: unscheduledCashiers });
   const overlaps = rows.filter((r) => r.weeks.some((w) => w.hasOverlap)).map((r) => r.cedula);
   if (overlaps.length) push("SHIFT_OVERLAP_DEDUPED", { cedulas: overlaps });
   if (paidCut) push("PERIOD_OVERLAPS_PAID_CUT", { cut: paidCut });
   if (to >= today) push("PERIOD_NOT_FINISHED");
   if (!directory.available) push("DIRECTORY_UNAVAILABLE");
-  if (!licenciasLoad.available) push("LICENCIAS_UNAVAILABLE");
+  if (!novedades.available) push("LICENCIAS_UNAVAILABLE");
   const licenciaTotals = {
     licenciaRemuneradaHoras: roundHours(rows.reduce((acc, r) => acc + r.licencias.licenciaRemuneradaHoras, 0)),
     licenciaNoRemuneradaDias: rows.reduce((acc, r) => acc + r.licencias.licenciaNoRemuneradaDias, 0),
@@ -358,7 +396,7 @@ export function createPayrollService({
     source: "live",
     period: { from, to, days: diffDays(to, from) + 1, isDefault, weeks },
     calendar: { sundays, holidays: holidays.list },
-    rows,
+    rows: rows.map(({ hasShifts: _s, cashier: _c, soloSurtidor: _o, fullyAbsent: _f, ...row }) => row),
     totals,
     licenciaTotals,
     siesa,

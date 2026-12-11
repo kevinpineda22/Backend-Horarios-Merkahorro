@@ -3,6 +3,8 @@ import { addDays, diffDays, isoDow, toEpochDay } from "../../sugerido/domain/dat
 /** First Monday of the 14-day payroll grid (W2). */
 export const PAYROLL_ANCHOR = "2026-08-31";
 export const DEFAULT_PERIOD_DAYS = 14;
+/** Longest report / cut: whole Monday-Sunday weeks only, so the 42 h weekly overtime stays exact. */
+export const MAX_PERIOD_WEEKS = 8;
 
 const isDate = (value) => {
   try {
@@ -18,8 +20,8 @@ export function periodError(from, to) {
   if (!isDate(from) || !isDate(to)) return "invalid date";
   if (isoDow(from) !== 1) return "from must be a Monday";
   if (isoDow(to) !== 7) return "to must be a Sunday";
-  const span = diffDays(to, from);
-  if (span !== 6 && span !== 13) return "length must be 7 or 14 days";
+  const days = diffDays(to, from) + 1;
+  if (days % 7 !== 0 || days < 7 || days > MAX_PERIOD_WEEKS * 7) return `length must be 1 to ${MAX_PERIOD_WEEKS} whole weeks`;
   return null;
 }
 
