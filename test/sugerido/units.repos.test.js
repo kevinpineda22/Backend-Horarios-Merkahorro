@@ -73,7 +73,7 @@ const MEAT_ROW = {
 test("getSettings exposes the meat parameters under `carnes` (numbers parsed, times as HH:MM)", async () => {
   const { client } = fakeSupabase({ tables: { sugerido_settings: ok(MEAT_ROW) } });
   const s = await createSettingsRepo(client).getSettings();
-  assert.deepEqual(s.carnes, { businessUnit: "003", productivity: 4.5, minStaff: 2, openingCrew: 2, openingStart: "06:00", closingEnd: "20:30", demandShiftMinutes: -15 });
+  assert.deepEqual(s.carnes, { businessUnit: "003", productivity: 4.5, minStaff: 2, openingCrew: 2, openingStart: "06:00", closingEnd: "20:30", demandShiftMinutes: -15, sedes: {} });
   assert.equal(s.utilization, 0.85, "cashier keys are untouched");
 });
 

@@ -1,6 +1,7 @@
 import { createHttpError } from "../../shared/http/HttpError.js";
 import { canAccessSede } from "../../shared/http/authorize.js";
-import { TEAM_CAJEROS, overtimeTeamKey } from "../horarios/domain/teams.js";
+import { TEAM_CAJEROS, TEAM_MEAT, overtimeTeamKey } from "../horarios/domain/teams.js";
+import { overtimeLimitsFor } from "../horarios/domain/teamOvertime.js";
 import { decisionEmail, requestEmail } from "./overtimeEmail.js";
 
 // Extra overtime requests (migrations 014 and 018). The cashier team and the meat counter team of a sede each have 10 h of
@@ -100,7 +101,13 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
     /** isAdmin also gates "Reporte a nómina" in the menu (the payroll API only serves admins). */
     async me(user) {
       const isAdmin = await isSchedulerAdmin(user);
-      return { isApprover: isApprover(user), canView: isApprover(user) || isAdmin, isAdmin };
+      // limits: the overtime rules per team, so the client can mirror them (see overtimeLimitsFor).
+      return {
+        isApprover: isApprover(user),
+        canView: isApprover(user) || isAdmin,
+        isAdmin,
+        limits: { [TEAM_CAJEROS]: overtimeLimitsFor(TEAM_CAJEROS), [TEAM_MEAT]: overtimeLimitsFor(TEAM_MEAT) },
+      };
     },
 
     /** A leader (admin / planner of the sede) asks for extra overtime hours for one sede-week. */
@@ -125,7 +132,11 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
       return { request, emailSent };
     },
 
-    /** The requests of ONE team in a sede-week (newest first; the cashiers by default) and the hours approved for that team. */
+    /**
+     * The requests of ONE team in a sede-week (newest first; the cashiers by default) and the hours approved for that team.
+     * Also the team's limits: teamBaseHours (overtime allowed without approved requests: cashiers 10, meat 0) and
+     * perPersonMaxOvertimeHours (hard cap per person: meat 2, cashiers null). Both null for a team without overtime control.
+     */
     async forWeek(access, sedeId, weekStart, teamKey = TEAM_CAJEROS) {
       if (!canAccessSede(access, sedeId)) throw createHttpError(403, "No tienes acceso a esta sede.", "FORBIDDEN_SEDE");
       const team = overtimeTeamKey(teamKey) ?? teamKey;
@@ -135,7 +146,8 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
         [...rows].sort((a, b) => String(b.requestedAt).localeCompare(String(a.requestedAt))).map((r) => toDto(r, profileOf)),
       );
       const approvedHours = rows.filter((r) => r.status === "APROBADA").reduce((sum, r) => sum + Number(r.hours), 0);
-      return { items, approvedHours };
+      const limits = overtimeLimitsFor(team);
+      return { items, approvedHours, teamBaseHours: limits?.teamBaseHours ?? null, perPersonMaxOvertimeHours: limits?.perPersonMaxOvertimeHours ?? null };
     },
 
     async listForApprovers(user, { status } = {}) {

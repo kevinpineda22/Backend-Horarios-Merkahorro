@@ -19,7 +19,7 @@ const at = (out, franja) => out.find((s) => s.franja === franja);
 
 test("defaults: the meat settings fall back to the documented values", () => {
   assert.deepEqual(resolveCarnes(undefined), {
-    businessUnit: "003", productivity: 4.5, minStaff: 2, openingCrew: 2, openingStart: "06:00", closingEnd: "20:30", demandShiftMinutes: -15,
+    businessUnit: "003", productivity: 4.5, minStaff: 2, openingCrew: 2, openingStart: "06:00", closingEnd: "20:30", demandShiftMinutes: -15, closingMarginMinutes: 30,
   });
   assert.equal(resolveCarnes({ minStaff: 3, openingCrew: null }).minStaff, 3);
   assert.equal(resolveCarnes({ minStaff: 3, openingCrew: null }).openingCrew, 2, "null falls back to the default");

@@ -24,8 +24,12 @@ export const MEAT_CARGOS = Object.freeze(["auxiliar de carnicos"]);
 /** True for the butcher cargos of the allowlist above. */
 export const isMeatCargo = (cargo) => MEAT_CARGOS.includes(normalizeCargo(cargo));
 
-/** Would this directory row be a schedulable butcher? Active, not pre-contractual, and a meat cargo. */
-const isSchedulableButcher = (row) => row?.activo === true && row.precontractual !== true && isMeatCargo(row.cargo);
+/**
+ * Would this directory row be a schedulable butcher? Active, not pre-contractual, and a meat cargo. `extraCargos` (normalized)
+ * are the cargos that ALSO count in one sede (per-sede setting, migration 020, e.g. the oven cargo at Copacabana).
+ */
+const isSchedulableButcher = (extraCargos) => (row) =>
+  row?.activo === true && row.precontractual !== true && (isMeatCargo(row.cargo) || extraCargos.has(normalizeCargo(row.cargo)));
 
 /** True for the cashier cargos of the allowlist above. */
 export const isCashierCargo = (cargo) => CASHIER_CARGOS.includes(normalizeCargo(cargo));
@@ -109,9 +113,12 @@ export function createStaffPort(empleadosService, sedeRepo, loansRepo = null) {
       return poolOf(sedeId, weekStart, isSchedulableCashier);
     },
 
-    /** Same as getCashierPool for the meat counter: active employees of the sede with a meat cargo, loan-aware. */
-    async getMeatPool(sedeId, weekStart = null) {
-      return poolOf(sedeId, weekStart, isSchedulableButcher);
+    /**
+     * Same as getCashierPool for the meat counter: active employees of the sede with a meat cargo, loan-aware.
+     * extraCargos: cargos that also count in THIS sede (exact match after normalization, like MEAT_CARGOS).
+     */
+    async getMeatPool(sedeId, weekStart = null, extraCargos = []) {
+      return poolOf(sedeId, weekStart, isSchedulableButcher(new Set(extraCargos.map(normalizeCargo))));
     },
   };
 }

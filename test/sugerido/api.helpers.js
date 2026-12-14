@@ -114,7 +114,7 @@ export function makeDeps({ history = buildHistory(), pool = POOL, meatPool = MEA
     },
     staffPort: {
       async getCashierPool(sedeId) { calls.staff.push(sedeId); return settle(state.pool.map ? state.pool.map((cedula) => ({ cedula })) : state.pool); },
-      async getMeatPool(sedeId, weekStart) { calls.meatStaff.push({ sedeId, weekStart }); return settle(state.meatPool.map ? state.meatPool.map((cedula) => ({ cedula })) : state.meatPool); },
+      async getMeatPool(sedeId, weekStart, extraCargos = []) { calls.meatStaff.push({ sedeId, weekStart, ...(extraCargos.length ? { extraCargos } : {}) }); return settle(state.meatPool.map ? state.meatPool.map((cedula) => ({ cedula })) : state.meatPool); },
     },
     absencesPort: absencesPort ?? { async getAbsences(args) { calls.absences.push(args); return settle(state.absences); } },
     ...(snapshotsRepo ? { snapshotsRepo } : {}),

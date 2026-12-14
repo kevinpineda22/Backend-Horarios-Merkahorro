@@ -98,6 +98,49 @@ const wholeNumber = (min, max) =>
 
 const slotTime = (label) => z.string({ invalid_type_error: `${label} debe ser una hora HH:MM` }).regex(/^([01]\d|2[0-3]):(00|15|30|45)$/, `${label} debe ser una hora HH:MM en intervalos de 15 minutos`);
 
+const MAX_CLOSING_MARGIN_MINUTES = 120;
+const MAX_SEDES_PER_PATCH = 20;
+const MAX_EXTRA_CARGOS = 10;
+const MAX_CARGO_LENGTH = 80;
+
+// Cargos of the directory that also count as butchers in ONE sede (trimmed, inner spaces collapsed, uppercase, unique).
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const extraCargos = z
+  .array(
+    z
+      .string({ invalid_type_error: "Cada cargo debe ser un texto" })
+      .transform((v) => v.replace(/\s+/g, " ").trim().toUpperCase())
+      .refine((v) => v.length >= 1 && v.length <= MAX_CARGO_LENGTH && !CONTROL_CHARS.test(v), { message: `Cada cargo debe tener entre 1 y ${MAX_CARGO_LENGTH} caracteres` }),
+    { invalid_type_error: "Se esperaba una lista de cargos" },
+  )
+  .max(MAX_EXTRA_CARGOS, `No puedes enviar más de ${MAX_EXTRA_CARGOS} cargos`)
+  .transform((cargos) => [...new Set(cargos)]);
+
+/** Per-sede meat settings (migration 020): a partial object per sede; unknown keys are stripped. weekdayClose null = the global closing time. */
+export const meatSedePatchSchema = z
+  .object({
+    minStaff: wholeNumber(0, MAX_MEAT_STAFF),
+    openingCrew: wholeNumber(0, MAX_MEAT_STAFF),
+    openingStart: slotTime("La hora de apertura del equipo"),
+    weekdayClose: slotTime("El cierre entre semana").nullable(),
+    sundayOpen: slotTime("La apertura de domingos"),
+    sundayClose: slotTime("El cierre de domingos"),
+    holidayOpen: slotTime("La apertura de festivos"),
+    holidayClose: slotTime("El cierre de festivos"),
+    extraCargos,
+  })
+  .partial()
+  .refine((c) => Object.values(c).some((v) => v !== undefined), { message: "Debes enviar al menos un parámetro por sede" })
+  .refine((c) => c.sundayOpen === undefined || c.sundayClose === undefined || c.sundayOpen < c.sundayClose, { message: "La apertura de domingos debe ser anterior al cierre" })
+  .refine((c) => c.holidayOpen === undefined || c.holidayClose === undefined || c.holidayOpen < c.holidayClose, { message: "La apertura de festivos debe ser anterior al cierre" });
+
+/** { [sedeId]: meatSedePatch }, at least one sede. */
+export const meatSedesPatchSchema = z
+  .record(sedeId, meatSedePatchSchema, { invalid_type_error: "Se esperaba un objeto con las sedes" })
+  .refine((m) => Object.keys(m).length >= 1, { message: "Debes enviar al menos una sede" })
+  .refine((m) => Object.keys(m).length <= MAX_SEDES_PER_PATCH, { message: `No puedes enviar más de ${MAX_SEDES_PER_PATCH} sedes` });
+
 /** Meat counter settings: a partial object under `carnes`; unknown keys are stripped. */
 export const carnesPatchSchema = z
   .object({
@@ -111,6 +154,8 @@ export const carnesPatchSchema = z
     openingStart: slotTime("La hora de apertura"),
     closingEnd: slotTime("La hora de cierre"),
     demandShiftMinutes: wholeNumber(-MAX_DEMAND_SHIFT_MINUTES, MAX_DEMAND_SHIFT_MINUTES).refine((n) => n % 15 === 0, "Debe ser múltiplo de 15 minutos"),
+    closingMarginMinutes: wholeNumber(0, MAX_CLOSING_MARGIN_MINUTES),
+    sedes: meatSedesPatchSchema,
   })
   .partial()
   .refine((c) => Object.values(c).some((v) => v !== undefined), { message: "Debes enviar al menos un parámetro de carnes" })

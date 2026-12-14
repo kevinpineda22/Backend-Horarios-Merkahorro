@@ -47,6 +47,14 @@ overrides and the pool are kept per unit. Accuracy and publish snapshots are CAJ
 (productivity * utilization)))` with the demand shifted by `demandShiftMinutes`, `openingCrew` people from `openingStart` until the first trading slot and
 `minStaff` from the last trading slot until `closingEnd` (see `domain/meatHeadcount.js`). The parameters live under `carnes` in `GET/PUT /settings`.
 
+### Per-sede meat settings (migration 020)
+
+`GET/PUT /settings` also carry `carnes.closingMarginMinutes` (global, default 30) and `carnes.sedes`: `{ [sedeId]: { minStaff, openingCrew, openingStart, weekdayClose | null, sundayOpen, sundayClose, holidayOpen, holidayClose, extraCargos } }`.
+PUT takes partial per-sede patches (times on 15-minute slots; a new sede needs minStaff, openingCrew and openingStart). A sede without a row uses the global values.
+A Sunday / holiday (holiday wins) with hours staffs only [open, close + margin); the opening crew exists only if `openingStart` is before the opening; `extraCargos` also count as butchers in that sede (configurable per sede; none seeded: the oven cargo of copacabana does not exist in the directory yet).
+Productivity, business unit and demand shift stay global. Meat runs freeze the values of their sede in the snapshot (`settings.carnes`, with a `sede` block).
+Without the migration the backend logs a warning and sizes every sede with the globals.
+
 ## Response shape notes
 
 - A slot has `suggested`, `required`, `available`, `shortfall`, `override`, `final` and `difference`. Orphan slots (a planner override on a

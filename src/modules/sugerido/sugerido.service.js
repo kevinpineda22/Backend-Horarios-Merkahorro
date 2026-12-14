@@ -9,7 +9,8 @@ import { computeFreshness } from "./domain/freshness.js";
 import { isWeekInRange } from "./domain/weekRange.js";
 import { createAccuracyService } from "./accuracy.service.js";
 import { computeMeatHeadcount } from "./domain/meatHeadcount.js";
-import { DEFAULT_UNIT, UNITS, isCarnes, resolveCarnes } from "./domain/units.js";
+import { DEFAULT_UNIT, UNITS, isCarnes, resolveMeatSettings } from "./domain/units.js";
+import { MEAT_PERSON_MAX_OVERTIME_HOURS } from "../horarios/domain/teamOvertime.js";
 import { capSlots, countOverRegisters, derivedRegisters, effectiveRegisters, reconcileSlots, registersWarning } from "./domain/registers.js";
 
 const METHOD = "forecast-blend-v1";
@@ -36,8 +37,17 @@ const snapshotOf = (settings) => {
   return { ...out, blockingAbsenceTypes: [...out.blockingAbsenceTypes] };
 };
 
-// The meat run also freezes the meat parameters it used (the cashier snapshot is unchanged).
-const snapshotFor = (settings, unit) => (isCarnes(unit) ? { ...snapshotOf(settings), carnes: resolveCarnes(settings.carnes) } : snapshotOf(settings));
+// The meat run also freezes the meat parameters it used, already resolved for THE SEDE of the run (per-sede staffing, Sunday and
+// holiday hours, extra cargos; the global values when the sede has no row). The cashier snapshot is unchanged.
+// Meat schedules are built without planned overtime: the capacity picture allows at most the per-person weekly cap.
+const snapshotFor = (settings, unit, sedeId) =>
+  isCarnes(unit)
+    ? {
+        ...snapshotOf(settings),
+        overtimeWeeklyHours: Math.min(settings.overtimeWeeklyHours, MEAT_PERSON_MAX_OVERTIME_HOURS),
+        carnes: resolveMeatSettings(settings.carnes, sedeId),
+      }
+    : snapshotOf(settings);
 
 // The counter has no checkout registers: no derived count, no override, no cap.
 const NO_REGISTERS = Object.freeze({ derived: null, override: null, effective: null });
@@ -225,7 +235,7 @@ export function createSugeridoService({ suggestionsRepo, settingsRepo, salesRepo
       assertUnit(unit);
       const sede = await suggestionsRepo.getSede(sedeId); // unmapped / inactive -> 404 before any source
       const settings = await settingsRepo.getSettings();
-      const snapshot = snapshotFor(settings, unit);
+      const snapshot = snapshotFor(settings, unit, sedeId);
       const meat = isCarnes(unit);
 
       // A failing source rejects the whole run: an unavailable pool is never an empty pool.
@@ -243,7 +253,7 @@ export function createSugeridoService({ suggestionsRepo, settingsRepo, salesRepo
       })();
       const [[history, registerCounts], pool, absenceResult] = await Promise.all([
         salesData,
-        meat ? staffPort.getMeatPool(sedeId, weekStart) : staffPort.getCashierPool(sedeId, weekStart),
+        meat ? staffPort.getMeatPool(sedeId, weekStart, snapshot.carnes.sede?.extraCargos ?? []) : staffPort.getCashierPool(sedeId, weekStart),
         absencesPort.getAbsences({ weekStart, blockingTypes: snapshot.blockingAbsenceTypes }),
       ]);
 

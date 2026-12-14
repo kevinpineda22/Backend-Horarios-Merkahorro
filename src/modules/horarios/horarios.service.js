@@ -7,7 +7,7 @@ import { publishBlockers, weekWarnings } from "./domain/weekRules.js";
 import { diffSnapshotRows } from "./domain/snapshotDiff.js";
 import { sanitizeSegmentsForShifts } from "./domain/segments.js";
 import { TEAM_CAJEROS, TEAM_MEAT, overtimeTeamKey } from "./domain/teams.js";
-import { TEAM_OVERTIME_HOURS, teamOvertimeMinutes } from "./domain/teamOvertime.js";
+import { overtimeLimitsFor, peopleOverOvertimeCap, personOvertimeMinutes, teamOvertimeMinutes } from "./domain/teamOvertime.js";
 
 const WRITER_ROLES = ["admin", "planner"];
 
@@ -137,14 +137,35 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
   }
 
   /**
-   * Team overtime budget of the cashiers and the meat counter: 10 h + the approved requests of THAT team in the sede-week.
-   * Other teams have no budget. The requests are read only when `minutes` exceeds the base 10 h, and a read error propagates
+   * Per-person overtime cap of a team (the meat counter: 2 h above the 42 h week; the cashiers have none). `rows` are the
+   * rule rows of the schedule. With `previousRows` (an edit of a published week) only people whose overtime grew are rejected,
+   * so a week that is already over can still be corrected downwards.
+   */
+  function assertPersonOvertimeCap(rows, teamKey, previousRows = null) {
+    const maxHours = overtimeLimitsFor(teamKey)?.perPersonMaxOvertimeHours;
+    if (maxHours === null || maxHours === undefined) return;
+    const before = previousRows ? personOvertimeMinutes(previousRows) : null;
+    const after = personOvertimeMinutes(rows);
+    const over = peopleOverOvertimeCap(rows, maxHours).filter((p) => !before || (after.get(p.cedula) ?? 0) > (before.get(p.cedula) ?? 0));
+    if (over.length === 0) return;
+    const err = createHttpError(
+      422,
+      `En el equipo de carnes nadie puede superar ${maxHours} horas extra por semana (más de ${42 + maxHours} horas en total). Reparte las horas entre el equipo.`,
+      "MEAT_PERSON_OVERTIME_CAP",
+    );
+    err.details = { maxOvertimeHours: maxHours, people: over };
+    throw err;
+  }
+
+  /**
+   * Team overtime budget of the cashiers (10 h) and the meat counter (0 h): the base plus the approved requests of THAT team
+   * in the sede-week. Other teams have no budget. The requests are read only when `minutes` exceeds the base 10 h, and a read error propagates
    * (fail closed). Exactly at budget is allowed.
    */
   async function assertWithinOvertimeBudget(sedeId, weekStart, minutes, teamKey = TEAM_CAJEROS) {
     const budgetTeam = overtimeTeamKey(teamKey);
     if (!budgetTeam) return;
-    const baseMinutes = TEAM_OVERTIME_HOURS * 60;
+    const baseMinutes = overtimeLimitsFor(budgetTeam).teamBaseHours * 60;
     if (minutes <= baseMinutes) return;
     // Rows without a team (a repo that predates migration 018) are the cashiers' requests.
     const requests = (overtimeRepo ? await overtimeRepo.listByWeek(sedeId, weekStart) : []).filter(
@@ -156,7 +177,7 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
     const err = createHttpError(
       422,
       budgetTeam === TEAM_MEAT
-        ? "El equipo de carnes supera las horas extra aprobadas para esta semana. Solicita las horas extra y espera la aprobación."
+        ? "El equipo de carnes no tiene horas extra aprobadas para esta semana. Las horas extra de carnes solo se permiten cuando son necesarias y están justificadas: solicítalas y espera la aprobación."
         : "El equipo de cajeros supera las horas extra aprobadas para esta semana. Solicita las horas extra y espera la aprobación.",
       "OVERTIME_NOT_APPROVED",
     );
@@ -364,6 +385,7 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
         const storedRows = (await repo.listShifts(current.id)).map(toRuleRow);
         const after = [...storedRows.filter((r) => !cedulas.includes(r.cedula)), ...normalized.map(payloadRuleRow(sedeId))];
         const afterMinutes = teamOvertimeMinutes(after);
+        assertPersonOvertimeCap(after, teamKey, storedRows);
         if (afterMinutes > teamOvertimeMinutes(storedRows)) await assertWithinOvertimeBudget(sedeId, weekStart, afterMinutes, teamKey);
       }
 
@@ -416,6 +438,7 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
         throw err;
       }
 
+      if (overtimeTeamKey(teamKey)) assertPersonOvertimeCap(stored, teamKey);
       if (overtimeTeamKey(teamKey)) await assertWithinOvertimeBudget(sedeId, weekStart, teamOvertimeMinutes(stored), teamKey);
 
       // Atomic with the state change (migration 014). Absent segments = the old publish, which also works without 014.
