@@ -44,6 +44,7 @@ function build({
   now = NOW,
   licencias = undefined,
   licenciasError = null,
+  loans = undefined,
 } = {}) {
   const calls = { shifts: [], drafts: [], schedules: [], dir: [] };
   const repo = {
@@ -64,7 +65,11 @@ function build({
   const novedadesRepo = licencias === undefined && !licenciasError ? undefined : {
     async listActiveOverlapping(args) { calls.licencias.push(args); if (licenciasError) throw licenciasError; return licencias; },
   };
-  const service = createPayrollService({ repo, empleadosService, novedadesRepo, getHolidayFn: (f) => HOLIDAYS[f] ?? null, now });
+  calls.loans = [];
+  const loansRepo = loans === undefined ? undefined : {
+    async listActiveByWeek(weekStart) { calls.loans.push(weekStart); return loans.filter((l) => l.weekStart === weekStart); },
+  };
+  const service = createPayrollService({ repo, empleadosService, novedadesRepo, loansRepo, getHolidayFn: (f) => HOLIDAYS[f] ?? null, now });
   return { service, calls };
 }
 const report = (service, access = ADMIN, q = {}) => service.report(access, { from: FROM, to: TO, ...q });
@@ -155,6 +160,34 @@ test("branch and store = the employee's own store, as the old scheduler; a loan 
   // Without a directory entry the last TRABAJO shift of the period (W5) is the fallback.
   const fallback = (await report(build({ shifts }).service)).rows[0];
   assert.deepEqual([fallback.siesaCode, fallback.sedeId, fallback.branchSource], ["011", "bello", "shift"]);
+});
+
+test("a loan in the period's last week sets branch and store to the host sede; a loan in an earlier week does not", async () => {
+  const loan = (cedula, weekStart, hostSedeId) => ({ cedula, weekStart, homeSedeId: "copacabana", hostSedeId });
+  const { service, calls } = build({
+    shifts: [
+      sh("10010001", "bello", "2026-11-03", "08:00", "12:00", { code: "011" }),
+      sh("10020002", "bello", "2026-10-28", "08:00", "12:00", { code: "011" }),
+      sh("10020002", "copacabana", "2026-11-04", "08:00", "12:00", { code: "003" }),
+    ],
+    directory: [emp("10010001", "copacabana"), emp("10020002", "copacabana")],
+    loans: [loan("10010001", "2026-11-02", "bello"), loan("10020002", FROM, "bello")],
+  });
+  const rows = Object.fromEntries((await report(service)).rows.map((r) => [r.cedula, r]));
+  assert.deepEqual(calls.loans, ["2026-11-02"], "only the last week's loans are read");
+  assert.deepEqual([rows["10010001"].siesaCode, rows["10010001"].sedeId], ["011", "bello"]);
+  assert.deepEqual([rows["10020002"].siesaCode, rows["10020002"].sedeId], ["003", "copacabana"]);
+});
+
+test("a failing loans read fails the report instead of guessing the branch", async () => {
+  const service = createPayrollService({
+    repo: { listShiftsInRange: async () => [], listSchedulesInRange: async () => ALL_PUBLISHED, listSedes: async () => CAT },
+    empleadosService: { list: async () => ({ data: [] }) },
+    loansRepo: { listActiveByWeek: async () => { throw new Error("db down"); } },
+    getHolidayFn: () => null,
+    now: NOW,
+  });
+  await assert.rejects(report(service), /db down/);
 });
 
 test("without a directory entry, last shift ties are broken by later start time, then by sede id ascending", async () => {

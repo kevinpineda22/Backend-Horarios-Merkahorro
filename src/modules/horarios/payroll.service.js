@@ -162,6 +162,7 @@ export function createPayrollService({
   empleadosService,
   profilesRepo,
   novedadesRepo = null, // optional: novedades discount work scheduled during an absence; licences are shown to nómina
+  loansRepo = null, // optional: a loan in the period's last week sets the SIESA branch to the host sede (old scheduler)
   getHolidayFn = getHoliday,
   now = () => new Date(),
 }) {
@@ -253,7 +254,7 @@ export function createPayrollService({
   const weeks = periodWeeks(from, to);
   const { sedeId } = query;
 
-  const [shiftRows, draftShifts, schedules, sedes, directory, paidCut, novedades] = await Promise.all([
+  const [shiftRows, draftShifts, schedules, sedes, directory, paidCut, novedades, lastWeekLoans] = await Promise.all([
     // Published schedules only (the repo filters in the database); the day before `from` covers midnight spill.
     repo.listShiftsInRange({ from: addDays(from, -1), to }),
     repo.listDraftWorkShifts ? repo.listDraftWorkShifts({ from, to }) : [],
@@ -262,7 +263,11 @@ export function createPayrollService({
     loadDirectory(),
     repo.findPaidCutOverlapping ? repo.findPaidCutOverlapping(from, to) : null,
     loadNovedades(from, to),
+    // Errors propagate on purpose: a silent fallback would send a loaned person with the wrong branch.
+    loansRepo ? loansRepo.listActiveByWeek(weeks[weeks.length - 1].weekStart) : [],
   ]);
+  // Active loans of the period's LAST week (one per cedula and week; the latest wins, like the old scheduler).
+  const loanHost = new Map(lastWeekLoans.map((l) => [l.cedula, l.hostSedeId]));
 
   const holidays = buildHolidaySet(from, to, getHolidayFn);
   const sundays = [];
@@ -303,11 +308,12 @@ export function createPayrollService({
       absences.push({ cedula, nombre: person?.nombre || null, sedeId: sedeOfDay, fecha: day.fecha, hours: day.hours, tipo: block?.tipo ?? null, subtipo: block?.subtipo ?? null });
     }
 
-    // Branch and store are the employee's own store (the directory), exactly as the old scheduler did
-    // (employee.almacen_codigo); a loan does not move them. The last shift is only the fallback.
+    // Branch and store as the old scheduler (employee.almacen_codigo of the period's last week): the host sede of a
+    // loan active in the last week, else the employee's own store (directory). The last shift is only the fallback.
+    const storeSede = loanHost.get(cedula) ?? person?.sedeId ?? null;
     let siesaCode = null;
     let branchSource = null;
-    if (person?.sedeId && catalog.get(person.sedeId)) [siesaCode, branchSource] = [catalog.get(person.sedeId), "directory"];
+    if (storeSede && catalog.get(storeSede)) [siesaCode, branchSource] = [catalog.get(storeSede), "directory"];
     else if (last?.siesa_code) [siesaCode, branchSource] = [last.siesa_code, "shift"];
     else if (last && catalog.get(last.sede_id)) [siesaCode, branchSource] = [catalog.get(last.sede_id), "sede"];
 
@@ -315,7 +321,7 @@ export function createPayrollService({
       cedula,
       nombre: person?.nombre || null,
       cargo: person?.cargo || last?.cargo || shifts.find((s) => s.cargo)?.cargo || null,
-      sedeId: person?.sedeId ?? last?.sede_id ?? null,
+      sedeId: storeSede ?? last?.sede_id ?? null,
       siesaCode,
       branchSource,
       inDirectory: directory.available ? Boolean(person) : null,

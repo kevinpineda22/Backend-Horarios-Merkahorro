@@ -137,6 +137,7 @@ export default createRoutes({
         empleadosService,
         profilesRepo: createProfilesRepo(lazyClient),
         novedadesRepo: createNovedadesRepo(lazyClient),
+        loansRepo,
       }),
     }),
     "/horarios": createHorariosRouter({
