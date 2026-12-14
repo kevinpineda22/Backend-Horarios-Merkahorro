@@ -5,7 +5,7 @@ import { validate } from "../../shared/http/validate.js";
 import { loadAccess, requireRole, requireSede } from "../../shared/http/authorize.js";
 import { isoDow, toEpochDay } from "../sugerido/domain/dates.js";
 import { TEAM_CAJEROS, overtimeTeamKey } from "../horarios/domain/teams.js";
-import { publishSnapshotSchema } from "../horarios/horarios.schemas.js";
+import { MAX_SNAPSHOT_BYTES, suggestionSnapshotSchema } from "../horarios/horarios.schemas.js";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const isMonday = (value) => {
@@ -29,20 +29,10 @@ const teamKeySchema = z
   .refine((value) => overtimeTeamKey(value) !== null, "Las horas extra solo aplican al equipo de cajas y al de carnes")
   .transform((value) => overtimeTeamKey(value));
 
-// What the system suggested per person when the request was made (same shape as the publish snapshot). Lenient on purpose,
-// like the publish body: a malformed or oversized snapshot is dropped (null) and the request still goes through.
-export const MAX_SNAPSHOT_BYTES = 200 * 1024;
-const suggestionSnapshot = publishSnapshotSchema
-  .refine((value) => JSON.stringify(value).length <= MAX_SNAPSHOT_BYTES, "La sugerencia es demasiado grande")
-  // Keep only what the comparison grid reads: the team and the per-person shifts (no recommendation, cargo or notes).
-  .transform((value) => {
-    const suggested = value.suggested;
-    if (!suggested) return null;
-    const shifts = suggested.shifts.map(({ cedula, fecha, tipo, startTime, endTime, breakMinutes, lunchStart }) => ({ cedula, fecha, tipo, startTime, endTime, breakMinutes, lunchStart }));
-    return { suggested: { ...(suggested.cedulas ? { cedulas: suggested.cedulas } : {}), shifts } };
-  })
-  .nullish()
-  .catch(null);
+// What the system suggested per person when the request was made: the shared lenient schema (a malformed or oversized
+// snapshot is dropped, never a 400). Re-exported for the existing imports.
+export { MAX_SNAPSHOT_BYTES };
+const suggestionSnapshot = suggestionSnapshotSchema;
 
 // Hours in half-hour steps, more than 0 and at most 100; a reason is mandatory.
 export const requestBodySchema = z.object({

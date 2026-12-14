@@ -211,3 +211,39 @@ test("listShiftsByCedulas pages too", async () => {
   assert.equal(rows.length, 1500);
   assert.deepEqual(log.filter((c) => c[0] === "range"), [["range", 0, 999], ["range", 1000, 1999]]);
 });
+
+// ---------------------------------------------------------------- suggestion stored with the week (migration 022)
+
+test("saveSuggestion updates only the suggestion columns of that schedule (no version / updated_at)", async () => {
+  const { client, log } = fake({ data: null, error: null });
+  const snapshot = { suggested: { shifts: [] } };
+  assert.equal(await createHorariosRepo(client).saveSuggestion(SCHED, snapshot), true);
+  assert.ok(has(log, "from", "sede_week_schedules"));
+  const update = log.find((c) => c[0] === "update")[1];
+  assert.deepEqual(Object.keys(update).sort(), ["suggestion_saved_at", "suggestion_snapshot"]);
+  assert.deepEqual(update.suggestion_snapshot, snapshot);
+  assert.ok(has(log, "eq", "id", SCHED));
+});
+
+test("saveSuggestion: a missing column (PGRST204 / 42703) is a warning and false; any other error throws", async () => {
+  for (const code of ["PGRST204", "42703"]) {
+    const warnings = [];
+    const { client } = fake({ data: null, error: { code, message: "no column" } });
+    assert.equal(await createHorariosRepo(client, { logger: { warn: (...a) => warnings.push(a) } }).saveSuggestion(SCHED, {}), false);
+    assert.equal(warnings.length, 1);
+  }
+  const { client } = fake({ data: null, error: { code: "XX000", message: "boom" } });
+  await assert.rejects(createHorariosRepo(client).saveSuggestion(SCHED, {}), (e) => e.code === "XX000");
+});
+
+test("findSuggestion reads just the suggestion columns; null when empty or when the columns are missing", async () => {
+  const hit = fake({ data: { suggestion_snapshot: { suggested: { shifts: [] } }, suggestion_saved_at: "2026-12-01T10:00:00Z" }, error: null });
+  assert.deepEqual(await createHorariosRepo(hit.client).findSuggestion(SCHED), { snapshot: { suggested: { shifts: [] } }, savedAt: "2026-12-01T10:00:00Z" });
+  assert.ok(has(hit.log, "select", "suggestion_snapshot, suggestion_saved_at"));
+  assert.equal(await createHorariosRepo(fake({ data: { suggestion_snapshot: null }, error: null }).client).findSuggestion(SCHED), null);
+  const warnings = [];
+  const missing = fake({ data: null, error: { code: "42703", message: "column does not exist" } });
+  assert.equal(await createHorariosRepo(missing.client, { logger: { warn: (...a) => warnings.push(a) } }).findSuggestion(SCHED), null);
+  assert.equal(warnings.length, 1);
+  await assert.rejects(createHorariosRepo(fake({ data: null, error: { code: "XX000", message: "boom" } }).client).findSuggestion(SCHED));
+});

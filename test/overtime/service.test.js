@@ -202,7 +202,7 @@ test("scheduler admins (super admins) see and decide Autorizaciones; planners do
 
 // ---------------------------------------------------------------- comparison (sugerido vs draft)
 
-async function withComparison({ stockers = new Set(), week = null, schedules = [], shifts = [], rows, weekError = null, snapshot = null, snapshotError = null } = {}) {
+async function withComparison({ stockers = new Set(), week = null, schedules = [], shifts = [], rows, weekError = null, snapshot = null, snapshotError = null, suggestion = undefined, suggestionError = null } = {}) {
   const base = setup({ rows: rows ?? [{ id: "r1", sedeId: "copacabana", weekStart: WEEK, teamKey: "CAJEROS", hours: 6, motivo: "m", status: "PENDIENTE", requestedBy: PLANNER.id, requestedAt: "2026-11-16T15:00:00.000Z" }] });
   const calls = [];
   const warnings = [];
@@ -219,6 +219,7 @@ async function withComparison({ stockers = new Set(), week = null, schedules = [
     schedulesRepo: {
       async listTeamSchedules(sedeId, weekStart) { calls.push(["listTeamSchedules", sedeId, weekStart]); return schedules; },
       async listShifts(id) { calls.push(["listShifts", id]); return shifts; },
+      ...(suggestion === undefined ? {} : { async findSuggestion(id) { calls.push(["findSuggestion", id]); if (suggestionError) throw suggestionError; return suggestion; } }),
     },
     staffPort: { async listStockerCedulas() { if (stockers instanceof Error) throw stockers; return stockers; } },
     empleadosService: { async list() { return { data: [{ cedula: "100", nombre: "Ana Pérez" }] }; } },
@@ -343,4 +344,48 @@ test("request: a snapshot goes to the repo only when given", async () => {
   const snapshot = { suggested: { shifts: [] } };
   await service.request(planner, { ...PLANNER }, "copacabana", "2026-11-30", { hours: 2, motivo: "b", snapshot });
   assert.deepEqual(state.rows[1].snapshot, snapshot);
+});
+
+// ---------------------------------------------------------------- comparison grid: schedule suggestion (migration 022) vs request snapshot
+
+const SCHEDULE_SUGGESTION = { suggested: { cedulas: ["100"], shifts: [{ cedula: "100", fecha: WEEK, tipo: "TRABAJO", startTime: "06:00", endTime: "14:00", breakMinutes: 0, lunchStart: null }] } };
+
+test("comparison.grid: prefers the suggestion saved with the schedule over the request's, and reports source + savedAt", async () => {
+  const { service, calls } = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: SHIFTS, snapshot: SNAPSHOT, suggestion: { snapshot: SCHEDULE_SUGGESTION, savedAt: "2026-12-01T10:00:00Z" } });
+  const { grid } = await service.comparison(ANNY, "r1");
+  assert.equal(grid.source, "schedule");
+  assert.equal(grid.savedAt, "2026-12-01T10:00:00Z");
+  assert.deepEqual(grid.suggested, SCHEDULE_SUGGESTION.suggested.shifts);
+  assert.deepEqual(calls.find((c) => c[0] === "findSuggestion"), ["findSuggestion", "s1"]);
+});
+
+test("comparison.grid: with no schedule suggestion it falls back to the request's snapshot (source request)", async () => {
+  for (const suggestion of [undefined, null]) {
+    const { service } = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: SHIFTS, snapshot: SNAPSHOT, suggestion });
+    const { grid } = await service.comparison(ANNY, "r1");
+    assert.equal(grid.source, "request");
+    assert.equal(grid.savedAt, null);
+    assert.deepEqual(grid.suggested, SNAPSHOT.suggested.shifts);
+  }
+});
+
+test("comparison.grid: a failing schedule suggestion read is a warning and falls back to the request's snapshot", async () => {
+  const { service, warnings } = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: SHIFTS, snapshot: SNAPSHOT, suggestion: null, suggestionError: new Error("column does not exist") });
+  const { grid } = await service.comparison(ANNY, "r1");
+  assert.equal(grid.source, "request");
+  assert.equal(warnings.length, 1);
+});
+
+test("comparison.grid: the schedule suggestion alone is enough; with neither it is unavailable", async () => {
+  const only = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: SHIFTS, suggestion: { snapshot: SCHEDULE_SUGGESTION, savedAt: null } });
+  assert.equal((await only.service.comparison(ANNY, "r1")).grid.source, "schedule");
+  const none = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: SHIFTS, suggestion: null });
+  assert.equal((await none.service.comparison(ANNY, "r1")).grid.available, false);
+});
+
+test("comparison.grid: an empty schedule suggestion is never preferred: the request's snapshot is used", async () => {
+  const { service } = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: SHIFTS, snapshot: SNAPSHOT, suggestion: { snapshot: { suggested: { shifts: [] } }, savedAt: "2026-12-01T10:00:00Z" } });
+  const { grid } = await service.comparison(ANNY, "r1");
+  assert.equal(grid.source, "request");
+  assert.deepEqual(grid.suggested, SNAPSHOT.suggested.shifts);
 });

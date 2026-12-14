@@ -175,6 +175,39 @@ export function createHorariosRepo(client, { logger = console } = {}) {
       return data ?? null;
     },
 
+    /**
+     * The per-person suggestion stored with a team week (migration 022), read apart from SCHEDULE_COLUMNS so reads work before it.
+     * Resolves { snapshot, savedAt } or null (no suggestion, or the columns are missing: warned, never thrown for that).
+     */
+    async findSuggestion(scheduleId) {
+      const { data, error } = await client.from("sede_week_schedules").select("suggestion_snapshot, suggestion_saved_at").eq("id", scheduleId).maybeSingle();
+      if (error) {
+        if (isMissingColumn(error)) {
+          logger?.warn?.("[horarios] sede_week_schedules.suggestion_snapshot is missing (apply migration 022)");
+          return null;
+        }
+        throw error;
+      }
+      return data?.suggestion_snapshot ? { snapshot: data.suggestion_snapshot, savedAt: data.suggestion_saved_at ?? null } : null;
+    },
+
+    /**
+     * Stores the suggestion of a team week: a plain update that never touches version / updated_at (the optimistic concurrency of
+     * shifts_save_week is untouched). Resolves true when stored, false when migration 022 is missing; any other error throws.
+     */
+    async saveSuggestion(scheduleId, snapshot) {
+      const { error } = await client
+        .from("sede_week_schedules")
+        .update({ suggestion_snapshot: snapshot, suggestion_saved_at: new Date().toISOString() })
+        .eq("id", scheduleId);
+      if (!error) return true;
+      if (isMissingColumn(error)) {
+        logger?.warn?.("[horarios] sede_week_schedules.suggestion_snapshot is missing (apply migration 022); suggestion not stored");
+        return false;
+      }
+      throw error;
+    },
+
     /** Every team schedule of one sede-week (any state), team order stable. Used for the `teams` summary. */
     async listTeamSchedules(sedeId, weekStart) {
       const { data, error } = await client

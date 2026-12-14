@@ -66,6 +66,12 @@ function fakes({ schedule = null, rows = [], neighbors = [], siblings = [], sede
       state.rows = [...state.rows.filter((r) => !args.cedulas.includes(r.cedula)), ...args.shifts.map((s) => dbRow(s))];
       return { id: SCHED, version: state.schedule.version };
     },
+    async saveSuggestion(scheduleId, snapshot) {
+      calls.push(["saveSuggestion", scheduleId, snapshot]);
+      if (state.suggestionError) throw state.suggestionError;
+      state.suggestion = snapshot;
+      return true;
+    },
     async publishWeek(args) {
       calls.push(["publishWeek", args]);
       state.schedule = { ...state.schedule, state: "PUBLICADO", version: state.schedule.version + 1, published_by: args.actor, published_at: "t3", updated_by: args.actor };
@@ -440,4 +446,54 @@ test("an already published week stores no new snapshot", async () => {
   const out = await service.publish(access.planner, user(PLANNER), "copacabana", W, { expectedVersion: 2, snapshot: SNAPSHOT });
   assert.equal(out.alreadyPublished, true);
   assert.equal(snapshotsRepo.created.length, 0);
+});
+
+// ---------------------------------------------------------------- suggestion stored with the draft (migration 022)
+
+const SUGGESTION = { suggested: { cedulas: ["11111111"], shifts: [{ cedula: "11111111", fecha: DAYS[0], tipo: "TRABAJO", startTime: "07:00", endTime: "15:00", breakMinutes: 0, lunchStart: null }] } };
+const saveArgs = (extra = {}) => ({ expectedVersion: 0, cedulas: ["11111111"], shifts: [work("11111111", DAYS[0])], ...extra });
+
+test("save with a suggestion stores it for the saved schedule, after saveWeek", async () => {
+  const { service, repo } = fakes();
+  const out = await service.save(access.planner, user(PLANNER), "copacabana", W, saveArgs({ suggestion: SUGGESTION }));
+  assert.equal(out.schedule.version, 1);
+  assert.deepEqual(called(repo, "saveSuggestion")[0].slice(1), [SCHED, SUGGESTION]);
+  const order = repo.calls.map((c) => c[0]);
+  assert.ok(order.indexOf("saveWeek") < order.indexOf("saveSuggestion"));
+});
+
+test("save without a suggestion never touches the stored one", async () => {
+  const { service, repo } = fakes();
+  await service.save(access.planner, user(PLANNER), "copacabana", W, saveArgs());
+  await service.save(access.planner, user(PLANNER), "copacabana", W, saveArgs({ suggestion: null, expectedVersion: 1 }));
+  assert.equal(called(repo, "saveSuggestion").length, 0);
+});
+
+test("save still succeeds (and warns) when storing the suggestion fails", async () => {
+  const warnings = [];
+  const { service, repo } = fakes({ logger: { warn: (...a) => warnings.push(a) } });
+  repo.state.suggestionError = new Error("column does not exist");
+  const out = await service.save(access.planner, user(PLANNER), "copacabana", W, saveArgs({ suggestion: SUGGESTION }));
+  assert.equal(out.schedule.version, 1);
+  assert.equal(out.shifts.length, 1);
+  assert.equal(warnings.length, 1);
+});
+
+test("save with a stale version fails before the suggestion is stored", async () => {
+  const { service, repo } = fakes({ schedule: stored() });
+  await assert.rejects(service.save(access.planner, user(PLANNER), "copacabana", W, saveArgs({ suggestion: SUGGESTION, expectedVersion: 0 })), code(409, "VERSION_CONFLICT"));
+  assert.equal(called(repo, "saveSuggestion").length, 0);
+});
+
+test("save works with a repo that has no saveSuggestion (older port)", async () => {
+  const { service, repo } = fakes();
+  delete repo.saveSuggestion;
+  const out = await service.save(access.planner, user(PLANNER), "copacabana", W, saveArgs({ suggestion: SUGGESTION }));
+  assert.equal(out.schedule.version, 1);
+});
+
+test("save with an empty suggestion never stores it", async () => {
+  const { service, repo } = fakes();
+  await service.save(access.planner, user(PLANNER), "copacabana", W, saveArgs({ suggestion: { suggested: { cedulas: [], shifts: [] } } }));
+  assert.equal(called(repo, "saveSuggestion").length, 0);
 });

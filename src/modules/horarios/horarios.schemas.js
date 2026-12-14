@@ -84,7 +84,7 @@ export const segmentsBodySchema = z
   .array(z.object({ cedula, fecha: date, segments: z.array(segmentIn).max(MAX_SEGMENTS_PER_SHIFT, `No puedes enviar más de ${MAX_SEGMENTS_PER_SHIFT} segmentos por turno`) }))
   .max(MAX_SHIFTS, `No puedes enviar más de ${MAX_SHIFTS} turnos`);
 
-export const saveBodySchema = z.object({
+const saveBodyBase = z.object({
   // null/absent means "the week was never saved" (version 0).
   expectedVersion: z
     .number({ invalid_type_error: "expectedVersion debe ser un número" })
@@ -127,6 +127,36 @@ const suggestedSnapshot = z.object({
 
 // The snapshot object on its own (recommendation + suggested), shared with the overtime request body.
 export const publishSnapshotSchema = z.object({ recommendation: recommendationSnapshot.nullish(), suggested: suggestedSnapshot.nullish() });
+
+// What the system suggested per person (same shape as the publish snapshot), shared by the overtime request body and the draft
+// save body. Lenient on purpose: a malformed or oversized suggestion is dropped (null, with a warning of sizes only) and the
+// request that carries it still goes through.
+export const MAX_SNAPSHOT_BYTES = 200 * 1024;
+export const suggestionSnapshotSchema = publishSnapshotSchema
+  .refine((value) => JSON.stringify(value).length <= MAX_SNAPSHOT_BYTES, "La sugerencia es demasiado grande")
+  // Keep only what the comparison grid reads: the team and the per-person shifts (no recommendation, cargo or notes).
+  .transform((value) => {
+    const suggested = value.suggested;
+    if (!suggested) return null;
+    const shifts = suggested.shifts.map(({ cedula, fecha, tipo, startTime, endTime, breakMinutes, lunchStart }) => ({ cedula, fecha, tipo, startTime, endTime, breakMinutes, lunchStart }));
+    return { suggested: { ...(suggested.cedulas ? { cedulas: suggested.cedulas } : {}), shifts } };
+  })
+  .nullish()
+  .catch((ctx) => {
+    // Sizes and the reason only, never the content (it names people).
+    const input = ctx.input;
+    let bytes = null;
+    try {
+      bytes = JSON.stringify(input)?.length ?? null;
+    } catch {
+      /* unserializable */
+    }
+    console.warn("[horarios] suggestion dropped", { reason: ctx.error.issues.map((i) => i.message).slice(0, 3), bytes, maxBytes: MAX_SNAPSHOT_BYTES });
+    return null;
+  });
+
+// Saving a draft may carry the per-person suggestion the leader started from (stored best-effort, never blocks the save).
+export const saveBodySchema = saveBodyBase.extend({ suggestion: suggestionSnapshotSchema });
 
 export const publishBodySchema = z.object({
   expectedVersion: z

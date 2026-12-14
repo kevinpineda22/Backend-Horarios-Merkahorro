@@ -36,7 +36,7 @@ const weekText = (weekStart) => {
  * Optional ports of the "sugerido vs borrador" comparison (all read-only; without them the matching side is "not available"):
  *   sugeridoService     getWeek(user, sedeId, weekStart, unit) -> the sugerido week view (run + overrides)
  *   staffPort           listStockerCedulas() -> Set of cedulas (cajero-surtidor); a failure degrades to "everybody counts"
- *   schedulesRepo       listTeamSchedules(sedeId, weekStart) / listShifts(scheduleId) (the horarios repo)
+ *   schedulesRepo       listTeamSchedules(sedeId, weekStart) / listShifts(scheduleId) / findSuggestion(scheduleId) (the horarios repo)
  *   empleadosService    list(access) -> { data: [{ cedula, nombre }] }, only to put names on the people (cosmetic)
  */
 // "08:00:00" (Postgres time) -> "08:00".
@@ -49,11 +49,13 @@ const toSnapshotRow = (r) => ({ cedula: r.cedula, fecha: r.fecha, tipo: r.tipo, 
  * The per-person day-by-day grid: the suggestion stored with the request (`suggested`, plus the cashier team's `cedulas`)
  * against the current schedule rows (`current`). available is false without a stored suggestion or without a schedule.
  */
-export function buildGrid(snapshot, shifts) {
+export function buildGrid(snapshot, shifts, { source = null, savedAt = null } = {}) {
   const suggested = snapshot?.suggested?.shifts;
   if (!Array.isArray(suggested) || !Array.isArray(shifts)) return { available: false, suggested: [], current: [] };
   return {
     available: true,
+    source,
+    savedAt,
     teamCedulas: Array.isArray(snapshot.suggested.cedulas) ? snapshot.suggested.cedulas : null,
     suggested: suggested.map(toSnapshotRow),
     current: shifts.map(toSnapshotRow),
@@ -175,6 +177,17 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
     }
   }
 
+  // The suggestion saved with the schedule row (migration 022): { snapshot, savedAt } or null; never fatal.
+  async function scheduleSuggestion(schedule) {
+    if (!schedule || !schedulesRepo?.findSuggestion) return null;
+    try {
+      return await schedulesRepo.findSuggestion(schedule.id);
+    } catch (err) {
+      logger?.warn?.("[overtime] schedule suggestion not available for the comparison:", err?.message);
+      return null;
+    }
+  }
+
   async function namesByCedula() {
     if (!empleadosService) return new Map();
     try {
@@ -262,17 +275,22 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
       const row = await repo.findById(id);
       if (!row) throw createHttpError(404, "No encontramos esa solicitud.", "OVERTIME_REQUEST_NOT_FOUND");
       const team = teamOf(row);
-      const [sede, week, schedule, snapshot] = await Promise.all([
+      const [sede, week, schedule, requestSnapshot] = await Promise.all([
         repo.findSede(row.sedeId),
         sugeridoWeek(user, row.sedeId, row.weekStart, unitOfTeam(team)),
         scheduleOf(row.sedeId, row.weekStart, team),
         storedSnapshot(row.id),
       ]);
+      // Preference: the suggestion saved with the schedule (the leader's last draft save), then the one frozen with the request.
+      const fromSchedule = await scheduleSuggestion(schedule);
+      const useSchedule = fromSchedule?.snapshot?.suggested?.shifts?.length > 0;
+      const snapshot = useSchedule ? fromSchedule.snapshot : requestSnapshot;
+      const origin = useSchedule ? { source: "schedule", savedAt: fromSchedule.savedAt ?? null } : { source: "request", savedAt: null };
       const shifts = schedule ? await schedulesRepo.listShifts(schedule.id) : null;
       // Stockers only matter for the cashiers; the meat counter has no registers (undefined = not applicable).
       const stockers = unitOfTeam(team) === UNIT_CAJAS && shifts ? await stockerCedulas() : undefined;
       const result = buildComparison({ weekStart: row.weekStart, week, shifts, requestedHours: row.hours, stockers });
-      const grid = buildGrid(snapshot, shifts);
+      const grid = buildGrid(snapshot, shifts, origin);
       const names = result.people.length || grid.available ? await namesByCedula() : new Map();
       if (grid.available) grid.names = Object.fromEntries([...gridCedulas(grid)].map((c) => [c, names.get(normalizeCedula(c)) ?? null]));
       return {

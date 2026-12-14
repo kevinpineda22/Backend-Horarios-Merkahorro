@@ -352,7 +352,7 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
       );
     },
 
-    async save(access, user, sedeId, weekStart, { expectedVersion, cedulas, shifts, segments = null }, teamKey = TEAM_CAJEROS) {
+    async save(access, user, sedeId, weekStart, { expectedVersion, cedulas, shifts, segments = null, suggestion = null }, teamKey = TEAM_CAJEROS) {
       assertCanWrite(access, sedeId);
       await assertSede(sedeId);
       const normalized = normalizeWeekPayload({ weekStart, cedulas, shifts });
@@ -395,6 +395,14 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
 
       const nameOf = nameResolver();
       const saved = await repo.findSchedule(sedeId, weekStart, teamKey);
+      // Best-effort and AFTER the save: the suggestion is a convenience for the overtime approvers, never a reason to fail.
+      if (suggestion?.suggested?.shifts?.length) {
+        try {
+          await repo.saveSuggestion?.(saved.id, suggestion);
+        } catch (err) {
+          logger?.warn?.("[horarios] suggestion not stored", { sedeId, weekStart, teamKey, message: err?.message });
+        }
+      }
       const rows = await repo.listShifts(saved.id);
       return { schedule: await toScheduleDto(saved, sedeId, weekStart, nameOf, teamKey), shifts: rows.map(toShiftDto), warnings };
     },

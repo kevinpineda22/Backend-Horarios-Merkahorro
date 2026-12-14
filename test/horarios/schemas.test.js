@@ -152,3 +152,30 @@ test("historyQuerySchema also carries the team (default CAJEROS)", () => {
   assert.equal(historyQuerySchema.parse({ team: "cargo:x" }).team, "CARGO:X");
   assert.equal(snapshotsListQuerySchema.parse({ limit: "5" }).team, undefined);
 });
+
+test("saveBodySchema: the suggestion is optional, stripped to the grid fields, and lenient (malformed or oversized -> null, never a 400)", () => {
+  assert.equal(saveBodySchema.parse(body()).suggestion ?? null, null);
+  const suggestion = { recommendation: { slots: [] }, suggested: { cedulas: ["11111111"], shifts: [shift({ cargo: "CAJERO", observacion: "x" })] } };
+  const parsed = saveBodySchema.parse(body({ suggestion }));
+  assert.deepEqual(parsed.suggestion.suggested.cedulas, ["11111111"]);
+  assert.equal("cargo" in parsed.suggestion.suggested.shifts[0], false);
+  assert.equal("recommendation" in parsed.suggestion, false);
+  assert.equal(saveBodySchema.parse(body({ suggestion: { suggested: { shifts: "nope" } } })).suggestion, null);
+  assert.equal(saveBodySchema.parse(body({ suggestion: "x" })).suggestion, null);
+  const big = { suggested: { shifts: [shift({ observacion: "x".repeat(300 * 1024) })] } };
+  assert.equal(saveBodySchema.parse(body({ suggestion: big })).suggestion, null);
+});
+
+test("saveBodySchema: a dropped suggestion logs a warning with sizes only, never the content", () => {
+  const original = console.warn;
+  const seen = [];
+  console.warn = (...args) => seen.push(args);
+  try {
+    saveBodySchema.parse(body({ suggestion: { suggested: { shifts: "11111111-secret" } } }));
+  } finally {
+    console.warn = original;
+  }
+  assert.equal(seen.length, 1);
+  assert.ok(!JSON.stringify(seen).includes("11111111-secret"));
+  assert.ok("bytes" in seen[0][1]);
+});
