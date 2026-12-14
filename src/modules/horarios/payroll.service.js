@@ -303,17 +303,19 @@ export function createPayrollService({
       absences.push({ cedula, nombre: person?.nombre || null, sedeId: sedeOfDay, fecha: day.fecha, hours: day.hours, tipo: block?.tipo ?? null, subtipo: block?.subtipo ?? null });
     }
 
+    // Branch and store are the employee's own store (the directory), exactly as the old scheduler did
+    // (employee.almacen_codigo); a loan does not move them. The last shift is only the fallback.
     let siesaCode = null;
     let branchSource = null;
-    if (last?.siesa_code) [siesaCode, branchSource] = [last.siesa_code, "shift"];
+    if (person?.sedeId && catalog.get(person.sedeId)) [siesaCode, branchSource] = [catalog.get(person.sedeId), "directory"];
+    else if (last?.siesa_code) [siesaCode, branchSource] = [last.siesa_code, "shift"];
     else if (last && catalog.get(last.sede_id)) [siesaCode, branchSource] = [catalog.get(last.sede_id), "sede"];
-    else if (person?.sedeId && catalog.get(person.sedeId)) [siesaCode, branchSource] = [catalog.get(person.sedeId), "directory"];
 
     all.push({
       cedula,
       nombre: person?.nombre || null,
       cargo: person?.cargo || last?.cargo || shifts.find((s) => s.cargo)?.cargo || null,
-      sedeId: last?.sede_id ?? person?.sedeId ?? null,
+      sedeId: person?.sedeId ?? last?.sede_id ?? null,
       siesaCode,
       branchSource,
       inDirectory: directory.available ? Boolean(person) : null,

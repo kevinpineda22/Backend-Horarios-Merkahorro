@@ -238,7 +238,7 @@ test("saveCut recomputes on the server and stores a full snapshot incl. zero-hou
   const worked = byCedula["10010001"];
   assert.deepEqual(
     [worked.nombre, worked.cargo, worked.sede_id, worked.siesa_code, worked.branch_source, worked.in_directory],
-    ["Nombre 10010001", "Cajero", "copacabana", "003", "shift", true],
+    ["Nombre 10010001", "Cajero", "copacabana", "003", "directory", true],
   );
   assert.deepEqual(
     [worked.worked_hours, worked.extras, worked.nocturnas, worked.dominicales, worked.festivos, worked.sunday_festive_hours],

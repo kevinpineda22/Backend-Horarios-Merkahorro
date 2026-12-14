@@ -122,7 +122,7 @@ test("computes concepts, the response shape and the SIESA tuple of a Sunday shif
   const row = r.rows.find((x) => x.cedula === "10010001");
   assert.deepEqual(
     [row.nombre, row.cargo, row.sedeId, row.siesaCode, row.branchSource, row.inDirectory],
-    ["Nombre 10010001", "Cajero", "copacabana", "003", "shift", true],
+    ["Nombre 10010001", "Cajero", "copacabana", "003", "directory", true],
   );
   assert.equal(row.totals.dominicales, 8);
   assert.equal(row.totals.workedHours, 8);
@@ -144,20 +144,20 @@ test("holidays come from the injected calendar and count in festivos", async () 
   assert.equal(r.rows[0].totals.festivos, 4);
 });
 
-test("branch = last TRABAJO shift of the period (W5), also taking the sede of that shift", async () => {
-  const { service } = build({
-    shifts: [
-      sh("10010001", "copacabana", "2026-10-27", "08:00", "12:00", { code: "003" }),
-      sh("10010001", "bello", "2026-11-03", "08:00", "12:00", { code: "011" }),
-      sh("10010001", "copacabana", "2026-11-04", "08:00", "12:00", { code: "003", tipo: "DESCANSO" }),
-    ],
-    directory: [emp("10010001", "copacabana")],
-  });
-  const row = (await report(service)).rows[0];
-  assert.deepEqual([row.siesaCode, row.sedeId, row.branchSource], ["011", "bello", "shift"]);
+test("branch and store = the employee's own store, as the old scheduler; a loan to another sede does not move them", async () => {
+  const shifts = [
+    sh("10010001", "copacabana", "2026-10-27", "08:00", "12:00", { code: "003" }),
+    sh("10010001", "bello", "2026-11-03", "08:00", "12:00", { code: "011" }),
+    sh("10010001", "copacabana", "2026-11-04", "08:00", "12:00", { code: "003", tipo: "DESCANSO" }),
+  ];
+  const own = (await report(build({ shifts, directory: [emp("10010001", "copacabana")] }).service)).rows[0];
+  assert.deepEqual([own.siesaCode, own.sedeId, own.branchSource], ["003", "copacabana", "directory"]);
+  // Without a directory entry the last TRABAJO shift of the period (W5) is the fallback.
+  const fallback = (await report(build({ shifts }).service)).rows[0];
+  assert.deepEqual([fallback.siesaCode, fallback.sedeId, fallback.branchSource], ["011", "bello", "shift"]);
 });
 
-test("last shift ties are broken by later start time, then by sede id ascending", async () => {
+test("without a directory entry, last shift ties are broken by later start time, then by sede id ascending", async () => {
   const { service } = build({
     shifts: [
       sh("10010001", "bello", "2026-11-03", "08:00", "10:00", { code: "011" }),
@@ -165,26 +165,27 @@ test("last shift ties are broken by later start time, then by sede id ascending"
       sh("10020002", "copacabana", "2026-11-03", "08:00", "10:00", { code: "003" }),
       sh("10020002", "bello", "2026-11-03", "08:00", "10:00", { code: "011" }),
     ],
-    directory: [emp("10010001", "bello"), emp("10020002", "bello")],
   });
   const rows = Object.fromEntries((await report(service)).rows.map((r) => [r.cedula, r]));
   assert.equal(rows["10010001"].siesaCode, "003");
   assert.equal(rows["10020002"].siesaCode, "011", "bello < copacabana");
 });
 
-test("branch falls back: shift snapshot -> sede catalog -> directory sede -> missing", async () => {
+test("branch falls back: directory sede -> shift snapshot -> sede catalog -> missing", async () => {
   const { service } = build({
     shifts: [
-      sh("10010001", "bello", "2026-11-03", "08:00", "12:00", { code: null }),
-      sh("10020002", "sinCodigo", "2026-11-03", "08:00", "12:00", { code: null }),
-      sh("10030003", "sinCodigo", "2026-11-03", "08:00", "12:00", { code: null }),
+      sh("10010001", "bello", "2026-11-03", "08:00", "12:00", { code: "011" }),
+      sh("10020002", "copacabana", "2026-11-03", "08:00", "12:00", { code: "011" }),
+      sh("10030003", "bello", "2026-11-03", "08:00", "12:00", { code: null }),
+      sh("10040004", "sinCodigo", "2026-11-03", "08:00", "12:00", { code: null }),
     ],
-    directory: [emp("10010001", "copacabana"), emp("10020002", "copacabana"), emp("10030003", "sinCodigo")],
+    directory: [emp("10010001", "copacabana"), emp("10040004", "sinCodigo")],
   });
   const rows = Object.fromEntries((await report(service)).rows.map((r) => [r.cedula, r]));
-  assert.deepEqual([rows["10010001"].siesaCode, rows["10010001"].branchSource], ["011", "sede"]);
-  assert.deepEqual([rows["10020002"].siesaCode, rows["10020002"].branchSource], ["003", "directory"]);
-  assert.deepEqual([rows["10030003"].siesaCode, rows["10030003"].branchSource], [null, null]);
+  assert.deepEqual([rows["10010001"].siesaCode, rows["10010001"].branchSource], ["003", "directory"]);
+  assert.deepEqual([rows["10020002"].siesaCode, rows["10020002"].branchSource], ["011", "shift"]);
+  assert.deepEqual([rows["10030003"].siesaCode, rows["10030003"].branchSource], ["011", "sede"]);
+  assert.deepEqual([rows["10040004"].siesaCode, rows["10040004"].branchSource], [null, null]);
 });
 
 test("A4: missing branch blocks only rows with hours to export; the row is left out of the SIESA rows", async () => {
@@ -423,7 +424,7 @@ test("fingerprint depends on the holiday list and on the branch code", async () 
   });
   assert.notEqual(a.fingerprint, (await report(noHoliday)).fingerprint);
   const otherBranch = await report(
-    build({ shifts: [sh("10010001", "copacabana", "2026-11-01", "08:00", "12:00", { code: "004" })], directory }).service,
+    build({ shifts, directory: [emp("10010001", "bello")] }).service,
   );
   assert.notEqual(a.fingerprint, otherBranch.fingerprint);
 });
