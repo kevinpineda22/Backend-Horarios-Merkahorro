@@ -68,8 +68,8 @@ const LIMITS = {
 
 test("me: whether the caller approves (by e-mail, any case)", async () => {
   const { service } = setup();
-  assert.deepEqual(await service.me(RAMIRO), { isApprover: true, canView: true, isAdmin: false, limits: LIMITS });
-  assert.deepEqual(await service.me(OTHER), { isApprover: false, canView: false, isAdmin: false, limits: LIMITS });
+  assert.deepEqual(await service.me(RAMIRO), { isApprover: true, canView: true, canDecide: true, isAdmin: false, limits: LIMITS });
+  assert.deepEqual(await service.me(OTHER), { isApprover: false, canView: false, canDecide: false, isAdmin: false, limits: LIMITS });
 });
 
 // ---------------------------------------------------------------- request
@@ -156,8 +156,8 @@ test("decide: an approver never decides their own request (the other approver do
 
 test("an approver's address that is not confirmed does not approve", async () => {
   const { service } = setup();
-  assert.deepEqual(await service.me({ ...ANNY, emailConfirmed: false }), { isApprover: false, canView: false, isAdmin: false, limits: LIMITS });
-  assert.deepEqual(await service.me({ ...ANNY, emailConfirmed: true }), { isApprover: true, canView: true, isAdmin: false, limits: LIMITS });
+  assert.deepEqual(await service.me({ ...ANNY, emailConfirmed: false }), { isApprover: false, canView: false, canDecide: false, isAdmin: false, limits: LIMITS });
+  assert.deepEqual(await service.me({ ...ANNY, emailConfirmed: true }), { isApprover: true, canView: true, canDecide: true, isAdmin: false, limits: LIMITS });
 });
 
 // ---------------------------------------------------------------- branded e-mails
@@ -187,13 +187,15 @@ test("decision e-mail: approved is a violet pill, rejected grey; never green; th
   for (const html of [ok.html, no.html]) assert.doesNotMatch(html, /#16a34a|#22c55e|#166534|green/i);
 });
 
-test("scheduler admins see Autorizaciones (read only); planners do not; only approvers decide", async () => {
+test("scheduler admins (super admins) see and decide Autorizaciones; planners do neither", async () => {
   const { service } = setup();
   await service.request(planner, PLANNER, "copacabana", WEEK, { hours: 5, motivo: "x" });
-  assert.deepEqual(await service.me(KEVIN), { isApprover: false, canView: true, isAdmin: true, limits: LIMITS });
-  assert.deepEqual(await service.me(PLANNER), { isApprover: false, canView: false, isAdmin: false, limits: LIMITS });
+  assert.deepEqual(await service.me(KEVIN), { isApprover: false, canView: true, canDecide: true, isAdmin: true, limits: LIMITS });
+  assert.deepEqual(await service.me(PLANNER), { isApprover: false, canView: false, canDecide: false, isAdmin: false, limits: LIMITS });
   assert.equal((await service.listForApprovers(KEVIN, { status: "PENDIENTE" })).length, 1);
   await assert.rejects(service.listForApprovers(PLANNER, { status: "PENDIENTE" }), code(403, "NOT_AN_APPROVER"));
   const [item] = await service.listForApprovers(ANNY, { status: "PENDIENTE" });
-  await assert.rejects(service.decide(KEVIN, item.id, { decision: "APROBADA" }), code(403, "NOT_AN_APPROVER"));
+  await assert.rejects(service.decide(PLANNER, item.id, { decision: "APROBADA" }), code(403, "NOT_AN_APPROVER"));
+  const decided = await service.decide(KEVIN, item.id, { decision: "APROBADA" });
+  assert.equal(decided.status ?? decided.request?.status, "APROBADA");
 });

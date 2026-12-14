@@ -77,12 +77,12 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
     }
   }
 
-  const assertApprover = (user) => {
-    if (!isApprover(user)) throw createHttpError(403, "Solo los aprobadores de horas extra pueden hacer esto.", "NOT_AN_APPROVER");
+  const assertApprover = async (user) => {
+    if (!(await canDecide(user))) throw createHttpError(403, "Solo los aprobadores de horas extra pueden hacer esto.", "NOT_AN_APPROVER");
   };
 
-  // Who may LOOK at Autorizaciones: the approvers and the scheduler admins (sugerido_access role admin, which super
-  // admins get). Deciding stays with the approvers only.
+  // Who may look at AND decide in Autorizaciones: the approvers (OVERTIME_APPROVERS, who also get the e-mails) and the
+  // scheduler admins (sugerido_access role admin, which super admins get). Decided Dec 2026: super admins approve too.
   async function isSchedulerAdmin(user) {
     if (!accessRepo || !user?.id) return false;
     try {
@@ -96,6 +96,7 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
   async function canView(user) {
     return isApprover(user) || (await isSchedulerAdmin(user));
   }
+  const canDecide = canView;
 
   return {
     /** isAdmin also gates "Reporte a nómina" in the menu (the payroll API only serves admins). */
@@ -105,6 +106,7 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
       return {
         isApprover: isApprover(user),
         canView: isApprover(user) || isAdmin,
+        canDecide: isApprover(user) || isAdmin,
         isAdmin,
         limits: { [TEAM_CAJEROS]: overtimeLimitsFor(TEAM_CAJEROS), [TEAM_MEAT]: overtimeLimitsFor(TEAM_MEAT) },
       };
@@ -164,7 +166,7 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
 
     /** One approver's decision. Only a PENDIENTE request can be decided (a race resolves to 409 for the second one). */
     async decide(user, id, { decision, comment = null }) {
-      assertApprover(user);
+      await assertApprover(user);
       const current = await repo.findById(id);
       if (!current) throw createHttpError(404, "No encontramos esa solicitud.", "OVERTIME_REQUEST_NOT_FOUND");
       if (current.requestedBy === user.id) {
