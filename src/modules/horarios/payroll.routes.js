@@ -6,6 +6,8 @@ import {
   cutParamsSchema,
   cutQuerySchema,
   cutsQuerySchema,
+  employeeDetailQuerySchema,
+  employeeParamsSchema,
   reportQuerySchema,
   saveCutBodySchema,
   voidCutBodySchema,
@@ -34,6 +36,13 @@ export function createPayrollRouter({ authenticate, accessRepo, service }) {
     validate({ query: reportQuerySchema }),
     sede,
     asyncHandler(async (req, res) => res.json(await service.report(req.access, req.query))),
+  );
+
+  router.get(
+    "/employees/:cedula",
+    readers,
+    validate({ params: employeeParamsSchema, query: employeeDetailQuerySchema }),
+    asyncHandler(async (req, res) => res.json(await service.employeeDetail(req.access, req.params.cedula, req.query))),
   );
 
   const admins = readers;

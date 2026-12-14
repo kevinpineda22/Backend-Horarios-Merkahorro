@@ -24,6 +24,10 @@ const CEDULA_FORMAT = /^[0-9]{5,15}$/;
 const ADMIN_SCOPE = Object.freeze({ role: "admin", sedeIds: null });
 const CONCEPTS = ["extras", "nocturnas", "dominicales", "festivos"];
 
+const MINUTE_KEYS = ["worked", "ordinaryDay", "ordinaryNight", "extraDay", "extraNight", "sunday", "holiday", "discountedByNovedad"];
+const EMPTY_MINUTES = Object.fromEntries(MINUTE_KEYS.map((k) => [k, 0]));
+const clock = (minute) => `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
+
 const hhmm = (t) => (t == null ? null : String(t).slice(0, 5));
 const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -246,6 +250,54 @@ export function createPayrollService({
     }
   }
 
+  // One employee's report row from already loaded data. The single place where the row is computed: the report and
+  // the employee detail both call it. `trace` (optional) receives the engine's per-week/per-shift attribution.
+  // Returns null when there is nothing to report (only rest rows and not in the directory).
+  function buildEmployee(cedula, shifts, { from, to, holidays, catalog, loanHost, directory, novedades }, trace = null) {
+    const person = directory.byCedula.get(cedula) ?? null;
+    const blocks = novedades.blocks.get(cedula) ?? [];
+    const { weeks: weekData, totals, absentDays } = employeeNovelties(shifts.map(toRuleRow), from, to, holidays.set, blocks, trace);
+    if (!person && totals.workedHours === 0 && absentDays.length === 0) return null; // only rest rows and unknown: nothing to report
+    // A day off for a whole-day novedad is not a worked day, even if a shift was left on it.
+    const wholeDayOff = new Set(blocks.filter((b) => b.start === 0 && b.end === 1440).map((b) => b.fecha));
+    const workedDates = new Set(
+      shifts.filter((s) => s.tipo === "TRABAJO" && s.fecha >= from && s.fecha <= to && !wholeDayOff.has(s.fecha)).map((s) => s.fecha),
+    );
+    const licencias = licenciaSummary({ licencias: novedades.licencias.get(cedula) ?? [], weeks: weekData, workedDates, from, to });
+
+    const last = shifts
+      .filter((s) => s.tipo === "TRABAJO" && s.fecha >= from && s.fecha <= to)
+      .sort(compareLast)[0];
+
+    // Branch and store as the old scheduler (employee.almacen_codigo of the period's last week): the host sede of a
+    // loan active in the last week, else the employee's own store (directory). The last shift is only the fallback.
+    // W5: shift snapshot -> sede catalog of that shift -> catalog of the directory sede.
+    const storeSede = loanHost.get(cedula) ?? person?.sedeId ?? null;
+    let siesaCode = null;
+    let branchSource = null;
+    if (storeSede && catalog.get(storeSede)) [siesaCode, branchSource] = [catalog.get(storeSede), "directory"];
+    else if (last?.siesa_code) [siesaCode, branchSource] = [last.siesa_code, "shift"];
+    else if (last && catalog.get(last.sede_id)) [siesaCode, branchSource] = [catalog.get(last.sede_id), "sede"];
+
+    const row = {
+      cedula,
+      nombre: person?.nombre || null,
+      cargo: person?.cargo || last?.cargo || shifts.find((s) => s.cargo)?.cargo || null,
+      sedeId: storeSede ?? last?.sede_id ?? null,
+      siesaCode,
+      branchSource,
+      inDirectory: directory.available ? Boolean(person) : null,
+      hasShifts: shifts.some((s) => s.fecha >= from && s.fecha <= to),
+      cashier: Boolean(person) && person.activo !== false && (person.incluidoEnCaja === true || isCashierCargo(person.cargo)),
+      soloSurtidor: person?.excluidoDeCaja === true && person?.incluidoEnCaja !== true,
+      fullyAbsent: diffDays(to, from) + 1 === new Set(blocks.filter((b) => b.start === 0 && b.end === 1440).map((b) => b.fecha)).size,
+      weeks: weekData,
+      totals,
+      licencias,
+    };
+    return { row, absentDays, blocks, shifts, last, person };
+  }
+
   // Live computation shared by the report and the cut save (which needs the unfiltered rows).
   async function compute(access, query) {
   assertCanRead(access, query.sedeId);
@@ -280,26 +332,14 @@ export function createPayrollService({
     shiftsByCedula.get(r.cedula).push(r);
   }
 
+  const ctx = { from, to, holidays, catalog, loanHost, directory, novedades };
   const all = [];
   const absences = []; // SHIFT_ON_ABSENCE items (every sede; scoped below)
   const universe = new Set([...shiftsByCedula.keys(), ...directory.byCedula.keys()]);
   for (const cedula of universe) {
-    const shifts = shiftsByCedula.get(cedula) ?? [];
-    const person = directory.byCedula.get(cedula) ?? null;
-    const blocks = novedades.blocks.get(cedula) ?? [];
-    const { weeks: weekData, totals, absentDays } = employeeNovelties(shifts.map(toRuleRow), from, to, holidays.set, blocks);
-    if (!person && totals.workedHours === 0 && absentDays.length === 0) continue; // only rest rows and unknown: nothing to report
-    // A day off for a whole-day novedad is not a worked day, even if a shift was left on it.
-    const wholeDayOff = new Set(blocks.filter((b) => b.start === 0 && b.end === 1440).map((b) => b.fecha));
-    const workedDates = new Set(
-      shifts.filter((s) => s.tipo === "TRABAJO" && s.fecha >= from && s.fecha <= to && !wholeDayOff.has(s.fecha)).map((s) => s.fecha),
-    );
-    const licencias = licenciaSummary({ licencias: novedades.licencias.get(cedula) ?? [], weeks: weekData, workedDates, from, to });
-
-    const last = shifts
-      .filter((s) => s.tipo === "TRABAJO" && s.fecha >= from && s.fecha <= to)
-      .sort(compareLast)[0];
-    // W5: shift snapshot -> sede catalog of that shift -> catalog of the directory sede.
+    const built = buildEmployee(cedula, shiftsByCedula.get(cedula) ?? [], ctx);
+    if (!built) continue;
+    const { row, absentDays, blocks, shifts, last, person } = built;
     for (const day of absentDays) {
       const block = blocks.find((b) => b.fecha === day.fecha);
       // The sede of that day's shift; a night shift from the day before; else the person's last sede of the period.
@@ -307,32 +347,7 @@ export function createPayrollService({
       const sedeOfDay = work(day.fecha) ?? work(addDays(day.fecha, -1)) ?? last?.sede_id ?? person?.sedeId ?? null;
       absences.push({ cedula, nombre: person?.nombre || null, sedeId: sedeOfDay, fecha: day.fecha, hours: day.hours, tipo: block?.tipo ?? null, subtipo: block?.subtipo ?? null });
     }
-
-    // Branch and store as the old scheduler (employee.almacen_codigo of the period's last week): the host sede of a
-    // loan active in the last week, else the employee's own store (directory). The last shift is only the fallback.
-    const storeSede = loanHost.get(cedula) ?? person?.sedeId ?? null;
-    let siesaCode = null;
-    let branchSource = null;
-    if (storeSede && catalog.get(storeSede)) [siesaCode, branchSource] = [catalog.get(storeSede), "directory"];
-    else if (last?.siesa_code) [siesaCode, branchSource] = [last.siesa_code, "shift"];
-    else if (last && catalog.get(last.sede_id)) [siesaCode, branchSource] = [catalog.get(last.sede_id), "sede"];
-
-    all.push({
-      cedula,
-      nombre: person?.nombre || null,
-      cargo: person?.cargo || last?.cargo || shifts.find((s) => s.cargo)?.cargo || null,
-      sedeId: storeSede ?? last?.sede_id ?? null,
-      siesaCode,
-      branchSource,
-      inDirectory: directory.available ? Boolean(person) : null,
-      hasShifts: shifts.some((s) => s.fecha >= from && s.fecha <= to),
-      cashier: Boolean(person) && person.activo !== false && (person.incluidoEnCaja === true || isCashierCargo(person.cargo)),
-      soloSurtidor: person?.excluidoDeCaja === true && person?.incluidoEnCaja !== true,
-      fullyAbsent: diffDays(to, from) + 1 === new Set(blocks.filter((b) => b.start === 0 && b.end === 1440).map((b) => b.fecha)).size,
-      weeks: weekData,
-      totals,
-      licencias,
-    });
+    all.push(row);
   }
   all.sort((a, b) => byText(a.nombre ?? "￿", b.nombre ?? "￿") || byText(a.cedula, b.cedula));
 
@@ -421,6 +436,118 @@ export function createPayrollService({
   return {
     async report(access, query = {}) {
       return (await compute(access, query)).dto;
+    },
+
+    /**
+     * Audit view of ONE employee: every shift of the period with the minutes it contributed to each payroll bucket.
+     * The row, totals and SIESA lines come from the same buildEmployee/siesaOf the report uses; the per-shift split
+     * comes from the engine's own attribution (employeeNovelties `trace`), never from a second implementation.
+     */
+    async employeeDetail(access, cedula, query = {}) {
+      assertCanRead(access);
+      const today = bogotaToday(now());
+      const { from, to } = await resolvePeriod(query, today);
+      const weeks = periodWeeks(from, to);
+      const lastWeek = weeks[weeks.length - 1].weekStart;
+
+      const [shiftRows, sedes, directory, novedades, lastWeekLoans] = await Promise.all([
+        // Same window as the report (the day before `from` covers midnight spill); `cedula` narrows the query.
+        repo.listShiftsInRange({ from: addDays(from, -1), to, cedula }),
+        repo.listSedes(),
+        loadDirectory(),
+        loadNovedades(from, to),
+        loansRepo ? loansRepo.listActiveByWeek(lastWeek) : [],
+      ]);
+      const loanHost = new Map(lastWeekLoans.map((l) => [l.cedula, l.hostSedeId]));
+      const holidays = buildHolidaySet(from, to, getHolidayFn);
+      const catalog = new Map(sedes.map((s) => [s.sede_id, s.siesa_code ?? null]));
+      const shifts = shiftRows.filter((r) => r.cedula === cedula);
+
+      const trace = {};
+      const built = buildEmployee(cedula, shifts, { from, to, holidays, catalog, loanHost, directory, novedades }, trace);
+      if (!built) throw createHttpError(404, "No encontramos al empleado en este periodo.", "EMPLOYEE_NOT_IN_PERIOD");
+      const { row, blocks } = built;
+      if (!canAccessSede(access, row.sedeId)) {
+        throw createHttpError(403, "No tienes acceso a esta sede.", "FORBIDDEN_SEDE");
+      }
+
+      // Minutes per source row, summed over the weeks it touches (a shift crossing Sunday midnight spans two).
+      const perShift = shifts.map(() => ({ ...EMPTY_MINUTES }));
+      const mismatches = [];
+      for (const w of trace.weeks) {
+        const sum = { ...EMPTY_MINUTES };
+        w.attribution.forEach((a, i) => {
+          for (const k of MINUTE_KEYS) {
+            perShift[i][k] += a[k];
+            sum[k] += a[k];
+          }
+        });
+        const b = w.buckets;
+        const expected = {
+          worked: b.total,
+          ordinaryDay: b.ordinaryDay,
+          ordinaryNight: b.ordinaryNight,
+          extraDay: b.extraDay,
+          extraNight: b.extraNight,
+          sunday: b.sunday,
+          holiday: b.festive,
+          discountedByNovedad: b.absent,
+        };
+        for (const k of MINUTE_KEYS) {
+          if (sum[k] !== expected[k]) mismatches.push({ weekStart: w.weekStart, bucket: k, shifts: sum[k], week: expected[k] });
+        }
+      }
+
+      const view = (r, i) => ({
+        sedeId: r.sede_id,
+        tipo: r.tipo,
+        startTime: hhmm(r.start_time),
+        endTime: hhmm(r.end_time),
+        breakMinutes: r.break_minutes ?? 0,
+        crossesMidnight: Boolean(r.tipo === "TRABAJO" && r.start_time && r.end_time && hhmm(r.end_time) <= hhmm(r.start_time)),
+        status: r.schedule_state ?? "PUBLICADO", // the report only reads published schedules
+        minutes: perShift[i],
+      });
+      const order = (a, b) => byText(a.startTime ?? "", b.startTime ?? "") || byText(a.sedeId, b.sedeId);
+      const shiftsOn = (fecha) => shifts.flatMap((r, i) => (r.fecha === fecha ? [view(r, i)] : [])).sort(order);
+
+      const holidayName = new Map(holidays.list.map((h) => [h.fecha, h.nombre]));
+      const days = [];
+      for (let d = from; diffDays(to, d) >= 0; d = addDays(d, 1)) {
+        days.push({
+          fecha: d,
+          weekStart: mondayOf(d),
+          holiday: holidayName.has(d) ? { nombre: holidayName.get(d) } : null,
+          sunday: isoDow(d) === 7,
+          shifts: shiftsOn(d),
+          novedades: blocks
+            .filter((b) => b.fecha === d)
+            .map((b) => ({ tipo: b.tipo, subtipo: b.subtipo ?? null, start: clock(b.start), end: clock(b.end) })),
+        });
+      }
+      // Shifts of the day before the period whose minutes spill into it are counted by the engine, so they are listed.
+      const spillIn = shifts
+        .flatMap((r, i) => (r.fecha < from && perShift[i].worked + perShift[i].discountedByNovedad > 0 ? [{ fecha: r.fecha, ...view(r, i) }] : []))
+        .sort((a, b) => byText(a.fecha, b.fecha) || order(a, b));
+
+      const { hasShifts: _s, cashier: _c, soloSurtidor: _o, fullyAbsent: _f, ...reportRow } = row;
+      return {
+        period: { from, to },
+        employee: {
+          cedula: reportRow.cedula,
+          nombre: reportRow.nombre,
+          cargo: reportRow.cargo,
+          sedeId: reportRow.sedeId,
+          siesaCode: reportRow.siesaCode,
+          branchSource: reportRow.branchSource,
+        },
+        days,
+        spillIn,
+        weeks: reportRow.weeks,
+        totals: reportRow.totals,
+        siesa: siesaOf([row]).siesa,
+        checks: { shiftSumsMatchWeeks: mismatches.length === 0, mismatches },
+      };
     },
 
     /**

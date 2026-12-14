@@ -60,16 +60,17 @@ export function createPayrollRepo(client) {
      * is truncated. The filter is an inner embed over the (schedule_id, sede_id) FK, so BORRADOR shifts never
      * reach payroll. The embed is stripped from the rows: callers get plain shift rows.
      */
-    async listShiftsInRange({ from, to }) {
-      const rows = await fetchAll(() =>
-        client
+    async listShiftsInRange({ from, to, cedula }) {
+      const rows = await fetchAll(() => {
+        let query = client
           .from("shifts")
           .select(`${SHIFT_COLUMNS}, sede_week_schedules!inner(state)`)
           .eq("sede_week_schedules.state", "PUBLICADO")
           .gte("fecha", from)
-          .lte("fecha", to)
-          .order("id", { ascending: true }),
-      );
+          .lte("fecha", to);
+        if (cedula !== undefined) query = query.eq("cedula", cedula); // optional: one employee (audit detail)
+        return query.order("id", { ascending: true });
+      });
       return rows.map(({ sede_week_schedules: _schedule, ...shift }) => shift);
     },
 

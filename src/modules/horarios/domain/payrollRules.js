@@ -29,13 +29,16 @@ export const roundHours = (value) => Math.round((Number(value || 0) + Number.EPS
  * `blocked` are week-relative [from, to) minute intervals of a novedad: scheduled minutes inside them are not worked;
  * they are counted per day in `absentByDay` instead.
  */
-export function weekMinuteBuckets(rows, weekStart, holidays, blocked = []) {
+export function weekMinuteBuckets(rows, weekStart, holidays, blocked = [], attribution = null) {
   const occupied = new Uint8Array(WEEK);
   const absent = new Uint8Array(WEEK);
+  // Optional audit output: which row (index in `rows`) each counted minute came from. Never changes the buckets.
+  const owner = attribution ? new Int32Array(WEEK).fill(-1) : null;
   for (const [from, to] of blocked) for (let m = Math.max(0, from); m < Math.min(WEEK, to); m += 1) absent[m] = 1;
   const absentByDay = [0, 0, 0, 0, 0, 0, 0];
   let hasOverlap = false;
-  for (const row of rows) {
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+    const row = rows[rowIndex];
     if (row.tipo !== "TRABAJO" || !row.startTime || !row.endTime) continue;
     const span = spanMinutes(row.startTime, row.endTime);
     const breakMinutes = Math.min(Number(row.breakMinutes || 0), span);
@@ -44,7 +47,11 @@ export function weekMinuteBuckets(rows, weekStart, holidays, blocked = []) {
         if (occupied[m]) hasOverlap = true;
         else {
           occupied[m] = 1;
-          if (absent[m]) absentByDay[Math.floor(m / DAY)] += 1;
+          if (owner) owner[m] = rowIndex; // overlapping minutes belong to the first row in engine order
+          if (absent[m]) {
+            absentByDay[Math.floor(m / DAY)] += 1;
+            if (owner) attribution[rowIndex].discountedByNovedad += 1;
+          }
         }
       }
     }
@@ -80,9 +87,29 @@ export function weekMinuteBuckets(rows, weekStart, holidays, blocked = []) {
     if (sunday) buckets.sunday += 1;
     if (isHoliday[day]) buckets.festive += 1;
     if (sunday && isHoliday[day]) buckets.sundayFestive += 1;
+    if (owner) {
+      const a = attribution[owner[m]];
+      a.worked += 1;
+      a[extra ? (night ? "extraNight" : "extraDay") : night ? "ordinaryNight" : "ordinaryDay"] += 1;
+      if (sunday) a.sunday += 1;
+      if (isHoliday[day]) a.holiday += 1;
+    }
   }
   return buckets;
 }
+
+/** Zeroed per-row accumulators for the `attribution` argument of weekMinuteBuckets (one per row). */
+export const newAttribution = (rowCount) =>
+  Array.from({ length: rowCount }, () => ({
+    worked: 0,
+    ordinaryDay: 0,
+    ordinaryNight: 0,
+    extraDay: 0,
+    extraNight: 0,
+    sunday: 0,
+    holiday: 0,
+    discountedByNovedad: 0,
+  }));
 
 /** Weekly payroll concepts from the minute buckets. */
 export function weekNovelties(buckets, weekStart) {
@@ -105,12 +132,16 @@ const TOTAL_KEYS = ["workedHours", "extras", "nocturnas", "dominicales", "festiv
 /**
  * One employee over a cut of whole weeks [from, to] (from = Monday, to = Sunday). `absences` are the person's novedad
  * blocks (payrollAbsences.js). `absentDays` lists every date with scheduled minutes that were not counted.
+ * `trace` (optional, audit only): when an object is given it receives `trace.weeks = [{ weekStart, buckets,
+ * attribution }]`, where attribution[i] holds the minutes of rows[i] in that week. The return value is the same.
  */
-export function employeeNovelties(rows, from, to, holidays, absences = []) {
+export function employeeNovelties(rows, from, to, holidays, absences = [], trace = null) {
   const weeks = [];
   const absentDays = [];
   for (let start = from; diffDays(to, start) >= 6; start = addDays(start, 7)) {
-    const buckets = weekMinuteBuckets(rows, start, holidays, weekBlockedIntervals(absences, start));
+    const attribution = trace ? newAttribution(rows.length) : null;
+    const buckets = weekMinuteBuckets(rows, start, holidays, weekBlockedIntervals(absences, start), attribution);
+    if (trace) (trace.weeks ??= []).push({ weekStart: start, buckets, attribution });
     buckets.absentByDay.forEach((minutes, day) => {
       if (minutes > 0) absentDays.push({ fecha: addDays(start, day), hours: hours(minutes) });
     });

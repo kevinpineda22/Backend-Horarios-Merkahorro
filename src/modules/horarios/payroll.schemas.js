@@ -11,6 +11,14 @@ export const reportQuerySchema = z.object({
   sedeId: text.min(1, "Sede inválida").optional(),
 });
 
+// Same from/to rules as the report (shape only; the service decides PAYROLL_PERIOD_INVALID). No sedeId: access is
+// decided by the employee's own sede.
+export const employeeDetailQuerySchema = reportQuerySchema.pick({ from: true, to: true });
+
+export const employeeParamsSchema = z.object({
+  cedula: text.min(1, "Cédula inválida").max(30, "Cédula inválida").regex(/^[A-Za-z0-9.\-]+$/, "Cédula inválida"),
+});
+
 const CUTS_MAX_LIMIT = 200;
 
 export const cutsQuerySchema = z.object({
