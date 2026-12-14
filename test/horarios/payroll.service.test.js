@@ -585,3 +585,51 @@ test("CASHIERS_WITHOUT_SHIFTS lists SIESA cashiers with no published shift, sayi
   );
   assert.equal(r.rows[0].cashier, undefined, "internal flags never reach the response");
 });
+
+// ---- Multi-sede selection (sedeIds) ----
+
+const multi = () =>
+  build({
+    shifts: [
+      sh("10010001", "copacabana", "2026-10-28", "20:00", "23:30"),
+      sh("10020002", "bello", "2026-10-28", "20:00", "23:30", { code: "011" }),
+      sh("10030003", "sinCodigo", "2026-10-28", "20:00", "23:30", { code: "003" }),
+    ],
+    directory: [emp("10010001", "copacabana"), emp("10020002", "bello"), emp("10030003", "sinCodigo")],
+    schedules: [published("copacabana", FROM), published("bello", FROM)],
+    drafts: [{ sede_id: "copacabana", fecha: "2026-11-03" }, { sede_id: "sinCodigo", fecha: "2026-10-28" }],
+  });
+
+test("sedeIds narrows rows, totals, siesa and warnings to the selected sedes", async () => {
+  const { service } = multi();
+  const r = await report(service, ADMIN, { sedeIds: ["copacabana", "bello"] });
+  assert.deepEqual(r.rows.map((x) => x.cedula), ["10010001", "10020002"]);
+  assert.equal(r.totals.employees, 2);
+  assert.deepEqual([...new Set(r.siesa.rows.map((t) => t[0]))].sort(), [10010001, 10020002]);
+  assert.deepEqual(warn(r, "UNPUBLISHED_WEEKS").items.map((i) => i.sedeId), ["copacabana"]);
+  assert.ok(warn(r, "SEDE_WEEK_WITHOUT_SCHEDULE").items.every((i) => ["copacabana", "bello"].includes(i.sedeId)));
+  assert.equal(r.fingerprint, null);
+});
+
+test("sedeIds with one sede equals the legacy sedeId; both together are merged (union)", async () => {
+  const { service } = multi();
+  const a = await report(service, ADMIN, { sedeIds: ["bello"] });
+  const b = await report(service, ADMIN, { sedeId: "bello" });
+  assert.deepEqual(a.rows, b.rows);
+  const merged = await report(service, ADMIN, { sedeId: "bello", sedeIds: ["copacabana"] });
+  assert.deepEqual(merged.rows.map((x) => x.cedula), ["10010001", "10020002"]);
+});
+
+test("fingerprint stays null for any sede subset, and set for the whole company", async () => {
+  const { service } = multi();
+  assert.equal((await report(service, ADMIN, { sedeIds: ["copacabana", "bello", "sinCodigo"] })).fingerprint, null);
+  assert.equal((await report(service, ADMIN, { sedeIds: [] })).fingerprint !== null, true);
+  assert.match((await report(service, ADMIN)).fingerprint, /^[0-9a-f]{64}$/);
+});
+
+test("403 FORBIDDEN_SEDE when any requested sede is not accessible, before any read", async () => {
+  const { service, calls } = multi();
+  await rejects(report(service, PLANNER, { sedeIds: ["copacabana", "bello"] }), 403, "FORBIDDEN_SEDE");
+  assert.equal(calls.shifts.length, 0);
+  await rejects(report(service, PLANNER, { sedeId: "copacabana", sedeIds: ["bello"] }), 403, "FORBIDDEN_SEDE");
+});

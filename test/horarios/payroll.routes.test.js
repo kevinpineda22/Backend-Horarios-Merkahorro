@@ -133,3 +133,31 @@ test("default wiring rejects an anonymous /api/horarios/payroll/report with 401 
     await new Promise((r) => server.close(r));
   }
 });
+
+test("sedeIds is parsed to a trimmed, deduped list for the service", () =>
+  withApp(async ({ call, service }) => {
+    const res = await call(`${Q}&sedeIds=001,%20003,001,010`, "t-admin");
+    assert.equal(res.status, 200);
+    assert.deepEqual(service.calls[0][1].sedeIds, ["001", "003", "010"]);
+  }));
+
+test("sedeId keeps working and may come together with sedeIds", () =>
+  withApp(async ({ call, service }) => {
+    assert.equal((await call(`${Q}&sedeId=copacabana`, "t-admin")).status, 200);
+    assert.equal(service.calls[0][1].sedeId, "copacabana");
+    assert.equal(service.calls[0][1].sedeIds, undefined);
+    assert.equal((await call(`${Q}&sedeId=copacabana&sedeIds=a,b`, "t-admin")).status, 200);
+    assert.deepEqual([service.calls[1][1].sedeId, service.calls[1][1].sedeIds], ["copacabana", ["a", "b"]]);
+  }));
+
+test("invalid sedeIds lists are rejected with 400 VALIDATION_ERROR", () =>
+  withApp(async ({ call, service }) => {
+    const tooMany = Array.from({ length: 51 }, (_, i) => `s${i}`).join(",");
+    for (const bad of ["", "a,,b", ",", "a,", " , ", tooMany]) {
+      const res = await call(`${Q}&sedeIds=${encodeURIComponent(bad)}`, "t-admin");
+      assert.deepEqual([bad, res.status, res.json.code], [bad, 400, "VALIDATION_ERROR"]);
+    }
+    const max = Array.from({ length: 50 }, (_, i) => `s${i}`).join(",");
+    assert.equal((await call(`${Q}&sedeIds=${max}`, "t-admin")).status, 200);
+    assert.equal(service.calls.length, 1);
+  }));

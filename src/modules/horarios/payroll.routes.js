@@ -24,9 +24,16 @@ import {
 export function createPayrollRouter({ authenticate, accessRepo, service }) {
   const router = Router();
   const readers = requireRole("admin");
-  // Only checked when the caller narrows the report to one sede.
-  const sede = (req, res, next) =>
-    req.query.sedeId === undefined ? next() : requireSede((r) => r.query.sedeId)(req, res, next);
+  // Only checked when the caller narrows the report: EVERY requested sede (sedeId and/or sedeIds) must be accessible.
+  const requested = (r) => [...(r.query.sedeId === undefined ? [] : [r.query.sedeId]), ...(r.query.sedeIds ?? [])];
+  const sede = async (req, res, next) => {
+    for (const id of requested(req)) {
+      let failure;
+      await requireSede(() => id)(req, res, (err) => { failure = err; });
+      if (failure) return next(failure);
+    }
+    return next();
+  };
 
   router.use(authenticate, loadAccess(accessRepo));
 

@@ -200,11 +200,18 @@ export function createPayrollService({
     return rows.map((row) => cutView(row, nameOf));
   }
 
-  function assertCanRead(access, sedeId) {
+  // The sede filter of a request: the union of the legacy single `sedeId` and the `sedeIds` list, as a Set
+  // (null = no filter, the whole company).
+  function selectionOf({ sedeId, sedeIds } = {}) {
+    const ids = [...(sedeId === undefined ? [] : [sedeId]), ...(sedeIds ?? [])];
+    return ids.length ? new Set(ids) : null;
+  }
+
+  function assertCanRead(access, selection) {
     if (!access || !READER_ROLES.includes(access.role)) {
       throw createHttpError(403, "No tienes permisos para realizar esta acción.", "FORBIDDEN_ROLE");
     }
-    if (sedeId !== undefined && !canAccessSede(access, sedeId)) {
+    if (selection && [...selection].some((id) => !canAccessSede(access, id))) {
       throw createHttpError(403, "No tienes acceso a esta sede.", "FORBIDDEN_SEDE");
     }
   }
@@ -299,11 +306,11 @@ export function createPayrollService({
 
   // Live computation shared by the report and the cut save (which needs the unfiltered rows).
   async function compute(access, query) {
-  assertCanRead(access, query.sedeId);
+  const selection = selectionOf(query);
+  assertCanRead(access, selection);
   const today = bogotaToday(now());
   const { from, to, isDefault } = await resolvePeriod(query, today);
   const weeks = periodWeeks(from, to);
-  const { sedeId } = query;
 
   const [shiftRows, draftShifts, schedules, sedes, directory, paidCut, novedades, lastWeekLoans] = await Promise.all([
     // Published schedules only (the repo filters in the database); the day before `from` covers midnight spill.
@@ -350,12 +357,12 @@ export function createPayrollService({
   }
   all.sort((a, b) => byText(a.nombre ?? "￿", b.nombre ?? "￿") || byText(a.cedula, b.cedula));
 
-  const rows = all.filter((r) => canAccessSede(access, r.sedeId) && (sedeId === undefined || r.sedeId === sedeId));
+  const rows = all.filter((r) => canAccessSede(access, r.sedeId) && (!selection || selection.has(r.sedeId)));
 
   const { exportable, siesa } = siesaOf(rows);
   const totals = totalsOf(rows);
 
-  const inScope = (id) => canAccessSede(access, id) && (sedeId === undefined || id === sedeId);
+  const inScope = (id) => canAccessSede(access, id) && (!selection || selection.has(id));
   const warnings = [];
   const push = (code, extra) => warnings.push({ code, ...extra });
   // Always present: scheduling only covers what was programmed in this system (today, cashiers only),
@@ -390,7 +397,7 @@ export function createPayrollService({
   if (notInDirectory.length) push("NOT_IN_DIRECTORY", { cedulas: notInDirectory });
   // Work left on the schedule during a novedad: not paid as worked time. The leader should fix the schedule.
   const onAbsence = absences
-    .filter((a) => canAccessSede(access, a.sedeId) && (sedeId === undefined || a.sedeId === sedeId))
+    .filter((a) => canAccessSede(access, a.sedeId) && (!selection || selection.has(a.sedeId)))
     .sort((a, b) => byText(a.fecha, b.fecha) || byText(a.cedula, b.cedula));
   if (onAbsence.length) push("SHIFT_ON_ABSENCE", { items: onAbsence });
   // Cashiers in SIESA (or marked "Programar en caja") without any published shift in the period: whatever they worked
@@ -424,7 +431,7 @@ export function createPayrollService({
     paidCut: paidCut ?? null,
     cut: null,
     variations: null, // slice 3
-    fingerprint: isAdmin && sedeId === undefined ? fingerprintOf(all, holidays.list) : null,
+    fingerprint: isAdmin && !selection ? fingerprintOf(all, holidays.list) : null,
     permissions: { canSaveCut: isAdmin && !paidCut, canVoidCut: isAdmin },
   };
   return { dto, all, directoryAvailable: directory.available, unpublished };
@@ -629,8 +636,9 @@ export function createPayrollService({
     },
 
     /** The frozen snapshot of one cut as a report. Nothing is recomputed from shifts. */
-    async getCut(access, id, { sedeId } = {}) {
-      assertCanRead(access, sedeId);
+    async getCut(access, id, query = {}) {
+      const selection = selectionOf(query);
+      assertCanRead(access, selection);
       const found = await repo.getCut(id);
       if (!found) throw createHttpError(404, "Corte no encontrado.", "PAYROLL_CUT_NOT_FOUND");
       const { cut: cutRow, lines, weeks } = found;
@@ -672,7 +680,7 @@ export function createPayrollService({
           },
         }))
         .sort((a, b) => byText(a.nombre ?? "￿", b.nombre ?? "￿") || byText(a.cedula, b.cedula))
-        .filter((r) => canAccessSede(access, r.sedeId) && (sedeId === undefined || r.sedeId === sedeId));
+        .filter((r) => canAccessSede(access, r.sedeId) && (!selection || selection.has(r.sedeId)));
 
       const { exportable, siesa } = siesaOf(rows);
       const totals = totalsOf(rows);
