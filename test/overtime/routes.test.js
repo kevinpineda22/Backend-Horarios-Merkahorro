@@ -41,6 +41,7 @@ async function withApp(fn) {
     async request(access, user, sedeId, weekStart, body) { calls.push(["request", sedeId, weekStart, body]); return { request: { id: "r1" }, emailSent: true }; },
     async listForApprovers(user, query) { calls.push(["list", user.email, query]); return []; },
     async decide(user, id, body) { calls.push(["decide", user.email, id, body]); return { request: { id }, emailSent: true }; },
+    async comparison(user, id) { calls.push(["comparison", user.email, id]); return { request: { id } }; },
   };
   const router = createOvertimeRouter({
     authenticate: createAuthenticate({ verifyToken: async (t) => (TOKENS[t] ? { id: TOKENS[t], email: EMAILS[TOKENS[t]] } : null) }),
@@ -87,6 +88,15 @@ test("routes: approvers need no access row; me / list / decide only authenticate
     assert.equal((await call("GET", "/me", null)).status, 401);
     // Without an access row, the leader routes are closed.
     assert.equal((await call("GET", "/sedes/copacabana/weeks/2026-11-23", "t-anny")).status, 403);
+  }));
+
+test("routes: the comparison only authenticates (an approver without an access row reaches the service); bad id is 400, no token 401", () =>
+  withApp(async ({ call, calls }) => {
+    const ok = await call("GET", `/requests/${U("9")}/comparison`, "t-anny");
+    assert.equal(ok.status, 200);
+    assert.deepEqual(calls.at(-1), ["comparison", "analista@merkahorrosas.com", U("9")]);
+    assert.equal((await call("GET", "/requests/x/comparison", "t-anny")).status, 400);
+    assert.equal((await call("GET", `/requests/${U("9")}/comparison`, null)).status, 401);
   }));
 
 // ---------------------------------------------------------------- repo

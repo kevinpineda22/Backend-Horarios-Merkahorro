@@ -16,10 +16,11 @@ import { createEmpleadosService } from "./modules/empleados/empleados.service.js
 import { createEmployeeLoansRepo } from "./modules/empleados/employeeLoans.supabase.js";
 import { createEmployeeLoansService } from "./modules/empleados/employeeLoans.service.js";
 import { createSuggestionsRepo } from "./modules/sugerido/repositories/suggestions.supabase.js";
+import { createStaffPort } from "./modules/sugerido/repositories/staff.port.js";
 import { createSedeAliasRepo } from "./modules/empleados/sedeAliases.supabase.js";
 import { createLazyTrazabilidadClient } from "./modules/empleados/trazabilidad.client.js";
 import { createAccesosRepo, createProfilesRepo } from "./modules/accesos/accesos.supabase.js";
-import { createSugeridoModule } from "./modules/sugerido/sugerido.module.js";
+import { buildSugeridoService, createSugeridoModule } from "./modules/sugerido/sugerido.module.js";
 import { createHorariosRouter } from "./modules/horarios/horarios.routes.js";
 import { createHorariosService } from "./modules/horarios/horarios.service.js";
 import { createHorariosRepo } from "./modules/horarios/horarios.supabase.js";
@@ -76,6 +77,9 @@ const empleadosService = createEmpleadosService({
 
 const loansRepo = createEmployeeLoansRepo(lazyClient);
 
+// ONE sugerido service for /sugerido and for the overtime comparison, so they share its registers cache.
+const sugeridoService = buildSugeridoService({ client: lazyClient, empleadosService, getPool, loansRepo });
+
 export default createRoutes({
   modules: {
     // PUBLIC (no authenticate): employees look up their published shifts by cedula. Rate limited, minimal projection.
@@ -123,6 +127,10 @@ export default createRoutes({
       service: createOvertimeService({
         repo: createOvertimeRepo(lazyClient),
         accessRepo,
+        sugeridoService,
+        staffPort: createStaffPort(empleadosService, createSuggestionsRepo(lazyClient), loansRepo),
+        schedulesRepo: createHorariosRepo(lazyClient),
+        empleadosService,
         profilesRepo: createProfilesRepo(lazyClient),
         mailer: createMailer(),
         approvers: parseApprovers(process.env.OVERTIME_APPROVERS),
@@ -152,6 +160,6 @@ export default createRoutes({
       }),
     }),
     // Sales pool and Supabase are created on first use (see sugerido.module.js).
-    "/sugerido": createSugeridoModule({ authenticate, accessRepo, client: lazyClient, empleadosService, getPool, loansRepo }),
+    "/sugerido": createSugeridoModule({ authenticate, accessRepo, service: sugeridoService }),
   },
 });

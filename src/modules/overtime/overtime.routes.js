@@ -94,6 +94,13 @@ export function createOvertimeRouter({ authenticate, accessRepo, service }) {
     asyncHandler(async (req, res) => res.json({ data: await service.listForApprovers(req.user, req.query) })),
   );
 
+  // Approvers may have no sugerido_access row: only authenticate; the service checks they may decide (403 NOT_AN_APPROVER).
+  router.get(
+    "/requests/:id/comparison",
+    validate({ params: requestIdSchema }),
+    asyncHandler(async (req, res) => res.json({ data: await service.comparison(req.user, req.params.id) })),
+  );
+
   router.post(
     "/requests/:id/decision",
     validate({ params: requestIdSchema, body: decisionBodySchema }),

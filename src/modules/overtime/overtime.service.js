@@ -3,6 +3,9 @@ import { canAccessSede } from "../../shared/http/authorize.js";
 import { TEAM_CAJEROS, TEAM_MEAT, overtimeTeamKey } from "../horarios/domain/teams.js";
 import { overtimeLimitsFor } from "../horarios/domain/teamOvertime.js";
 import { decisionEmail, requestEmail } from "./overtimeEmail.js";
+import { buildComparison } from "./domain/comparison.js";
+import { normalizeCedula } from "../../shared/cedula.js";
+import { UNIT_CAJAS, UNIT_CARNES } from "../sugerido/domain/units.js";
 
 // Extra overtime requests (migrations 014 and 018). The cashier team and the meat counter team of a sede each have 10 h of
 // overtime a week (a request carries its team; approved hours only raise the budget of THAT team); when a leader needs more,
@@ -30,8 +33,15 @@ const weekText = (weekStart) => {
  *   repo         findSede / findPending(sedeId, weekStart, teamKey) / create / listByWeek / listByStatus / findById / decide (conditional on PENDIENTE)
  *   profilesRepo findById -> { nombre, correo }
  *   mailer       send({ to, subject, html, text }); a failure never undoes a request or a decision
+ * Optional ports of the "sugerido vs borrador" comparison (all read-only; without them the matching side is "not available"):
+ *   sugeridoService     getWeek(user, sedeId, weekStart, unit) -> the sugerido week view (run + overrides)
+ *   staffPort           listStockerCedulas() -> Set of cedulas (cajero-surtidor); a failure degrades to "everybody counts"
+ *   schedulesRepo       listTeamSchedules(sedeId, weekStart) / listShifts(scheduleId) (the horarios repo)
+ *   empleadosService    list(access) -> { data: [{ cedula, nombre }] }, only to put names on the people (cosmetic)
  */
-export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo = null, approvers = DEFAULT_APPROVERS, appUrl = "https://merkahorro.com", logger = console }) {
+const ADMIN_SCOPE = Object.freeze({ role: "admin", sedeIds: null });
+
+export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo = null, sugeridoService = null, staffPort = null, schedulesRepo = null, empleadosService = null, approvers = DEFAULT_APPROVERS, appUrl = "https://merkahorro.com", logger = console }) {
   const approverSet = new Set(approvers.map((e) => e.toLowerCase()));
   // Only a confirmed e-mail counts: someone who signs up with an approver's address without confirming it is not one.
   const isApprover = (user) => Boolean(user?.email) && user.emailConfirmed !== false && approverSet.has(String(user.email).toLowerCase());
@@ -98,6 +108,51 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
   }
   const canDecide = canView;
 
+  // The sugerido unit that sizes a team: the meat counter has its own run, every other overtime team is the cashiers'.
+  const unitOfTeam = (team) => (team === TEAM_MEAT ? UNIT_CARNES : UNIT_CAJAS);
+
+  async function sugeridoWeek(user, sedeId, weekStart, unit) {
+    if (!sugeridoService) return null;
+    try {
+      return await sugeridoService.getWeek(user, sedeId, weekStart, unit);
+    } catch (err) {
+      // The comparison must still answer with the draft when the sugerido cannot be read (outside the window, unmapped
+      // sede, sales or directory down): available.sugerido is false and the cause is logged.
+      logger?.warn?.("[overtime] sugerido not available for the comparison:", err?.code ?? err?.message);
+      return null;
+    }
+  }
+
+  /** Cedulas of the cajero-surtidor (they count at the register only while one is short), or null when they cannot be loaded. */
+  async function stockerCedulas() {
+    if (!staffPort?.listStockerCedulas) return null;
+    try {
+      return await staffPort.listStockerCedulas();
+    } catch (err) {
+      logger?.warn?.("[overtime] stockers not available for the comparison:", err?.message);
+      return null;
+    }
+  }
+
+  /** The schedule (draft or published) of the request's team: either spelling of the meat team is the same team. */
+  async function scheduleOf(sedeId, weekStart, team) {
+    if (!schedulesRepo) return null;
+    const rows = (await schedulesRepo.listTeamSchedules(sedeId, weekStart)).filter((r) => (overtimeTeamKey(r.team_key) ?? r.team_key) === team);
+    rows.sort((a, b) => String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? "")));
+    return rows[0] ?? null;
+  }
+
+  async function namesByCedula() {
+    if (!empleadosService) return new Map();
+    try {
+      const { data } = await empleadosService.list(ADMIN_SCOPE);
+      return new Map((data ?? []).map((e) => [normalizeCedula(e.cedula), e.nombre ?? null]));
+    } catch (err) {
+      logger?.warn?.("[overtime] names not available for the comparison:", err?.message);
+      return new Map();
+    }
+  }
+
   return {
     /** isAdmin also gates "Reporte a nómina" in the menu (the payroll API only serves admins). */
     async me(user) {
@@ -162,6 +217,38 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
         return sedes.get(id);
       };
       return Promise.all(rows.map(async (r) => toDto(r, profileOf, await sedeName(r.sedeId))));
+    },
+
+    /**
+     * What an approver needs to judge a request: the sugerido of the request's sede-week-team against the leader's schedule
+     * (draft or published) and the overtime of the people in it. Read-only; same audience as deciding (403 NOT_AN_APPROVER).
+     * The sugerido unit follows the team (meat counter -> CARNES, otherwise CAJAS). See domain/comparison.js for the numbers.
+     */
+    async comparison(user, id) {
+      await assertApprover(user);
+      const row = await repo.findById(id);
+      if (!row) throw createHttpError(404, "No encontramos esa solicitud.", "OVERTIME_REQUEST_NOT_FOUND");
+      const team = teamOf(row);
+      const [sede, week, schedule] = await Promise.all([
+        repo.findSede(row.sedeId),
+        sugeridoWeek(user, row.sedeId, row.weekStart, unitOfTeam(team)),
+        scheduleOf(row.sedeId, row.weekStart, team),
+      ]);
+      const shifts = schedule ? await schedulesRepo.listShifts(schedule.id) : null;
+      // Stockers only matter for the cashiers; the meat counter has no registers (undefined = not applicable).
+      const stockers = unitOfTeam(team) === UNIT_CAJAS && shifts ? await stockerCedulas() : undefined;
+      const result = buildComparison({ weekStart: row.weekStart, week, shifts, requestedHours: row.hours, stockers });
+      const names = result.people.length ? await namesByCedula() : new Map();
+      return {
+        request: { id: row.id, sedeId: row.sedeId, sedeName: sede?.nombre ?? row.sedeId, weekStart: row.weekStart, teamKey: team, hours: Number(row.hours), status: row.status },
+        unit: unitOfTeam(team),
+        available: result.available,
+        stockersKnown: result.stockersKnown,
+        schedule: schedule ? { id: schedule.id, status: schedule.state } : null,
+        summary: result.summary,
+        days: result.days,
+        people: result.people.map((p) => ({ cedula: p.cedula, nombre: names.get(normalizeCedula(p.cedula)) ?? null, hours: p.hours, overtimeHours: p.overtimeHours })),
+      };
     },
 
     /** One approver's decision. Only a PENDIENTE request can be decided (a race resolves to 409 for the second one). */

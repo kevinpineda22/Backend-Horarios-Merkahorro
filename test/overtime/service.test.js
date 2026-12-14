@@ -199,3 +199,112 @@ test("scheduler admins (super admins) see and decide Autorizaciones; planners do
   const decided = await service.decide(KEVIN, item.id, { decision: "APROBADA" });
   assert.equal(decided.status ?? decided.request?.status, "APROBADA");
 });
+
+// ---------------------------------------------------------------- comparison (sugerido vs draft)
+
+async function withComparison({ stockers = new Set(), week = null, schedules = [], shifts = [], rows, weekError = null } = {}) {
+  const base = setup({ rows: rows ?? [{ id: "r1", sedeId: "copacabana", weekStart: WEEK, teamKey: "CAJEROS", hours: 6, motivo: "m", status: "PENDIENTE", requestedBy: PLANNER.id, requestedAt: "2026-11-16T15:00:00.000Z" }] });
+  const calls = [];
+  const warnings = [];
+  const state = base.state;
+  const repo = {
+    async findSede(id) { return id === "copacabana" ? { sedeId: id, nombre: "Principal Copacabana" } : null; },
+    async findById(id) { return state.rows.find((r) => r.id === id) ?? null; },
+  };
+  const service = createOvertimeService({
+    repo,
+    accessRepo: { async findByUserId(id) { return id === KEVIN.id ? { role: "admin", sede_ids: null } : id === PLANNER.id ? { role: "planner", sede_ids: ["copacabana"] } : null; } },
+    sugeridoService: { async getWeek(user, sedeId, weekStart, unit) { calls.push(["getWeek", sedeId, weekStart, unit]); if (weekError) throw weekError; return week; } },
+    schedulesRepo: {
+      async listTeamSchedules(sedeId, weekStart) { calls.push(["listTeamSchedules", sedeId, weekStart]); return schedules; },
+      async listShifts(id) { calls.push(["listShifts", id]); return shifts; },
+    },
+    staffPort: { async listStockerCedulas() { if (stockers instanceof Error) throw stockers; return stockers; } },
+    empleadosService: { async list() { return { data: [{ cedula: "100", nombre: "Ana Pérez" }] }; } },
+    approvers: APPROVERS,
+    logger: { warn: (...a) => warnings.push(a) },
+  });
+  return { service, calls, warnings };
+}
+
+const SCHEDULE = { id: "s1", team_key: "CAJEROS", state: "BORRADOR", updated_at: "2026-11-20T10:00:00Z" };
+const WEEK_VIEW = { run: { id: "run-1" }, days: [{ fecha: WEEK, slots: [{ franja: "08:00", suggested: 1, final: 1 }, { franja: "08:15", suggested: 1, final: 1 }] }] };
+const SHIFTS = [{ cedula: "100", fecha: WEEK, tipo: "TRABAJO", start_time: "08:00:00", end_time: "09:00:00", break_minutes: 0 }];
+
+test("comparison: an approver (any e-mail case) gets the sugerido vs the draft of the request's team; cashiers use unit CAJAS", async () => {
+  const { service, calls } = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: SHIFTS });
+  const out = await service.comparison(RAMIRO, "r1");
+  assert.deepEqual(out.request, { id: "r1", sedeId: "copacabana", sedeName: "Principal Copacabana", weekStart: WEEK, teamKey: "CAJEROS", hours: 6, status: "PENDIENTE" });
+  assert.deepEqual(out.available, { sugerido: true, schedule: true });
+  assert.deepEqual(out.schedule, { id: "s1", status: "BORRADOR" });
+  assert.equal(out.summary.suggestedHours, 0.5);
+  assert.equal(out.summary.scheduledHours, 0.5);
+  assert.equal(out.summary.diffHours, 0);
+  assert.deepEqual(out.days[0].overSlots, []);
+  assert.equal(out.days[0].outsideHours, 0.5); // 08:30-09:00 is outside the sugerido's franjas
+  assert.deepEqual(out.people, [{ cedula: "100", nombre: "Ana Pérez", hours: 1, overtimeHours: 0 }]);
+  assert.deepEqual(calls[0], ["getWeek", "copacabana", WEEK, "CAJAS"]);
+});
+
+test("comparison: a scheduler admin may look at it too", async () => {
+  const { service } = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: SHIFTS });
+  assert.equal((await service.comparison(KEVIN, "r1")).request.id, "r1");
+});
+
+test("comparison: a planner or a stranger is 403 NOT_AN_APPROVER and nothing is read", async () => {
+  const { service, calls } = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: SHIFTS });
+  await assert.rejects(service.comparison(PLANNER, "r1"), code(403, "NOT_AN_APPROVER"));
+  await assert.rejects(service.comparison(OTHER, "r1"), code(403, "NOT_AN_APPROVER"));
+  assert.deepEqual(calls, []);
+});
+
+test("comparison: a missing request is 404", async () => {
+  const { service } = await withComparison();
+  await assert.rejects(service.comparison(ANNY, "nope"), code(404, "OVERTIME_REQUEST_NOT_FOUND"));
+});
+
+test("comparison: no sugerido run -> available.sugerido false; no schedule -> available.schedule false", async () => {
+  const { service } = await withComparison({ week: { run: null, days: [] }, schedules: [] });
+  const out = await service.comparison(ANNY, "r1");
+  assert.deepEqual(out.available, { sugerido: false, schedule: false });
+  assert.equal(out.schedule, null);
+  assert.equal(out.summary.suggestedHours, null);
+  assert.deepEqual(out.people, []);
+});
+
+test("comparison: a week outside the sugerido window is 'no sugerido', not an error", async () => {
+  const { service } = await withComparison({ weekError: Object.assign(new Error("x"), { code: "WEEK_OUT_OF_RANGE", statusCode: 400 }), schedules: [SCHEDULE], shifts: SHIFTS });
+  assert.deepEqual((await service.comparison(ANNY, "r1")).available, { sugerido: false, schedule: true });
+});
+
+test("comparison: any failure reading the sugerido degrades to available.sugerido false and is logged", async () => {
+  const { service, warnings } = await withComparison({ weekError: new Error("boom"), schedules: [SCHEDULE], shifts: SHIFTS });
+  const out = await service.comparison(ANNY, "r1");
+  assert.deepEqual(out.available, { sugerido: false, schedule: true });
+  assert.equal(warnings.length, 1);
+});
+
+test("comparison: stockers count only where a register is short; an unreadable list counts everybody and says stockersKnown false", async () => {
+  const two = [...SHIFTS, { cedula: "300", fecha: WEEK, tipo: "TRABAJO", start_time: "08:00:00", end_time: "09:00:00", break_minutes: 0 }];
+  const withStocker = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: two, stockers: new Set(["300"]) });
+  const known = await withStocker.service.comparison(ANNY, "r1");
+  assert.equal(known.stockersKnown, true);
+  assert.equal(known.summary.scheduledHours, 0.5); // 100 covers the 2 listed franjas; 300 (stocker) is not needed; 08:30-09:00 is outside
+  assert.equal(known.summary.outsideHours, 0.5);
+  const failing = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: two, stockers: new Error("directory down") });
+  const unknown = await failing.service.comparison(ANNY, "r1");
+  assert.equal(unknown.stockersKnown, false);
+  assert.equal(unknown.summary.scheduledHours, 1); // everybody counts: 2 people x 2 franjas
+  assert.equal(failing.warnings.length, 1);
+});
+
+test("comparison: the meat team uses unit CARNES and finds its schedule under either spelling of the cargo", async () => {
+  const meatRow = { id: "m1", sedeId: "copacabana", weekStart: WEEK, teamKey: "CARGO:AUXILIAR DE CÁRNICOS", hours: 2, motivo: "m", status: "PENDIENTE", requestedBy: PLANNER.id, requestedAt: "2026-11-16T15:00:00.000Z" };
+  const meatSchedule = { id: "s2", team_key: "CARGO:AUXILIAR DE CARNICOS", state: "PUBLICADO", updated_at: "2026-11-20T10:00:00Z" };
+  const { service, calls } = await withComparison({ rows: [meatRow], week: WEEK_VIEW, schedules: [SCHEDULE, meatSchedule], shifts: SHIFTS });
+  const out = await service.comparison(ANNY, "m1");
+  assert.equal(out.unit, "CARNES");
+  assert.deepEqual(out.schedule, { id: "s2", status: "PUBLICADO" });
+  assert.deepEqual(calls.find((c) => c[0] === "getWeek"), ["getWeek", "copacabana", WEEK, "CARNES"]);
+  assert.deepEqual(calls.find((c) => c[0] === "listShifts"), ["listShifts", "s2"]);
+});

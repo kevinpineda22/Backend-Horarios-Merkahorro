@@ -23,9 +23,18 @@ import { createNovedadesRepo } from "../novedades/novedades.supabase.js";
  * A missing POSTGRES_* configuration surfaces inside the sales query as 503 SALES_DB_UNAVAILABLE;
  * a missing TRAZABILIDAD_* configuration as 503 STAFF_SOURCE_UNAVAILABLE (see the empleados client).
  */
-export function createSugeridoModule({ authenticate, accessRepo, client, empleadosService, getPool, now, loansRepo = null }) {
+export function createSugeridoModule({ authenticate, accessRepo, client, empleadosService, getPool, now, loansRepo = null, service = null }) {
+  return createSugeridoRouter({
+    authenticate,
+    accessRepo,
+    service: service ?? buildSugeridoService({ client, empleadosService, getPool, now, loansRepo }),
+  });
+}
+
+/** The sugerido service alone, so another module (e.g. overtime's comparison) can share the instance the router uses. */
+export function buildSugeridoService({ client, empleadosService, getPool, now, loansRepo = null }) {
   const suggestionsRepo = createSuggestionsRepo(client);
-  const service = createSugeridoService({
+  return createSugeridoService({
     suggestionsRepo,
     settingsRepo: createSettingsRepo(client),
     // connect() is invoked inside the repository's try block, so a throwing getPool() is mapped
@@ -37,5 +46,4 @@ export function createSugeridoModule({ authenticate, accessRepo, client, emplead
     shiftsPort: createPublishedShiftsPort(createHorariosRepo(client)),
     ...(now ? { now } : {}),
   });
-  return createSugeridoRouter({ authenticate, accessRepo, service });
 }
