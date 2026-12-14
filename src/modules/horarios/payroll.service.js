@@ -82,10 +82,9 @@ function siesaOf(rows) {
     exportable,
     siesa: {
       headers: [...SIESA_HEADERS],
-      rows: siesaTuples(exportable.filter((r) => r.siesaCode)),
-      errors: exportable
-        .filter((r) => !r.siesaCode)
-        .map((r) => ({ cedula: r.cedula, nombre: r.nombre, code: "MISSING_BRANCH" })),
+      // Every line goes to the payroll branch (SIESA_PAYROLL_BRANCH): a person without a store is still exportable.
+      rows: siesaTuples(exportable),
+      errors: [],
     },
   };
 }
@@ -389,8 +388,6 @@ export function createPayrollService({
 
   const notInDirectory = rows.filter((r) => r.inDirectory === false && r.totals.workedHours > 0).map((r) => r.cedula);
   if (notInDirectory.length) push("NOT_IN_DIRECTORY", { cedulas: notInDirectory });
-  const missingBranch = exportable.filter((r) => !r.siesaCode).map((r) => r.cedula);
-  if (missingBranch.length) push("MISSING_BRANCH", { cedulas: missingBranch });
   // Work left on the schedule during a novedad: not paid as worked time. The leader should fix the schedule.
   const onAbsence = absences
     .filter((a) => canAccessSede(access, a.sedeId) && (sedeId === undefined || a.sedeId === sedeId))
@@ -684,8 +681,6 @@ export function createPayrollService({
       cut.totals = Object.fromEntries(CONCEPTS.map((k) => [k, totals[k]]));
 
       const warnings = [{ code: "PARTIAL_COVERAGE" }];
-      const missingBranch = exportable.filter((r) => !r.siesaCode).map((r) => r.cedula);
-      if (missingBranch.length) warnings.push({ code: "MISSING_BRANCH", cedulas: missingBranch });
 
       return {
         source: "cut",

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   SIESA_HEADERS,
+  SIESA_PAYROLL_BRANCH,
   employeeNovelties,
   siesaTuples,
   variation,
@@ -59,7 +60,10 @@ for (const c of fx.cases) {
     const tuples = siesaTuples(
       results.map(({ employee, result }) => ({ cedula: employee.cedula, siesaCode: employee.siesaCode, weeks: result.weeks })),
     );
-    assert.deepStrictEqual(tuples, c.expected.siesa);
+    // The old scheduler wrote the store's code in SUCURSAL; payroll now uploads every employee with branch 001.
+    // Everything else (cedula, concept, hours, blanks) stays strictly equal to the old engine.
+    const withPayrollBranch = c.expected.siesa.map((t) => t.map((cell, i) => (i === 1 ? SIESA_PAYROLL_BRANCH : cell)));
+    assert.deepStrictEqual(tuples, withPayrollBranch);
   });
 }
 

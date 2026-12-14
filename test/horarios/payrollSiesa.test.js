@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SIESA_HEADERS, siesaTuples, variation } from "../../src/modules/horarios/domain/payrollRules.js";
+import { SIESA_HEADERS, SIESA_PAYROLL_BRANCH, siesaTuples, variation } from "../../src/modules/horarios/domain/payrollRules.js";
 
 const wk = (weekStart, { extras = 0, nocturnas = 0, dominicales = 0, festivos = 0 } = {}) => ({
   weekStart,
@@ -31,7 +31,7 @@ test("groups weekly values per concept and keeps the concept order 103, 105, 108
     rows.map((r) => [r[2], r[6]]),
     [[103, 8], [105, 8], [108, 2], [113, 2]],
   );
-  assert.deepEqual(rows[0], [1012345678, "003", 103, "", "", "", 8, 0, ...blank(12)]);
+  assert.deepEqual(rows[0], [1012345678, "001", 103, "", "", "", 8, 0, ...blank(12)]);
   assert.equal(rows[0].length, 20);
 });
 
@@ -43,21 +43,21 @@ test("skips concepts with zero hours and employees with nothing to export", () =
   assert.deepEqual(rows.map((r) => [r[0], r[2]]), [[1012345678, 103], [1012345678, 108]]);
 });
 
-test("cedula is a Number up to 15 digits, text otherwise; branch is padded to 3", () => {
+test("cedula is a Number up to 15 digits, text otherwise; the branch is always 001", () => {
   const rows = siesaTuples([
     line("123456789012345", "7", [wk("2026-08-31", { extras: 1 })]),
     line("1234567890123456", "11", [wk("2026-08-31", { extras: 1 })]),
     line("CE-123", "0123", [wk("2026-08-31", { extras: 1 })]),
   ]);
   assert.equal(rows[0][0], 123456789012345);
-  assert.equal(rows[0][1], "007");
+  assert.equal(rows[0][1], "001");
   assert.equal(rows[1][0], "1234567890123456");
-  assert.equal(rows[1][1], "011");
+  assert.equal(rows[1][1], "001");
   assert.equal(rows[2][0], "CE-123");
-  assert.equal(rows[2][1], "0123");
+  assert.equal(rows[2][1], "001");
 });
 
-test("the same cedula and branch on two lines merge into one row per concept", () => {
+test("the same cedula on two lines merges into one row per concept", () => {
   const rows = siesaTuples([
     line("1012345678", "003", [wk("2026-08-31", { extras: 0.33 })]),
     line("1012345678", "003", [wk("2026-09-07", { extras: 0.33 })]),
@@ -66,12 +66,22 @@ test("the same cedula and branch on two lines merge into one row per concept", (
   assert.equal(rows[0][6], 0.66);
 });
 
-test("the same cedula with two branches keeps separate rows", () => {
+test("the same cedula with lines from two stores merges into one row: the store is not part of the key", () => {
   const rows = siesaTuples([
     line("1012345678", "003", [wk("2026-08-31", { extras: 1 })]),
     line("1012345678", "011", [wk("2026-08-31", { extras: 2 })]),
   ]);
-  assert.deepEqual(rows.map((r) => [r[1], r[6]]), [["003", 1], ["011", 2]]);
+  assert.deepEqual(rows.map((r) => [r[1], r[6]]), [["001", 3]]);
+});
+
+test("the SUCURSAL column is always 001 whatever siesaCode is, including null or missing", () => {
+  assert.equal(SIESA_PAYROLL_BRANCH, "001");
+  for (const code of ["003", "011", "7", "0123", "", null, undefined]) {
+    const rows = siesaTuples([line("1012345678", code, [wk("2026-08-31", { extras: 1 })])]);
+    assert.equal(rows.length, 1, `code ${JSON.stringify(code)}`);
+    assert.equal(rows[0][1], "001", `code ${JSON.stringify(code)}`);
+  }
+  assert.equal(siesaTuples([{ cedula: "1012345678", weeks: [wk("2026-08-31", { extras: 1 })] }])[0][1], "001");
 });
 
 test("variation: no previous cut means no comparison", () => {

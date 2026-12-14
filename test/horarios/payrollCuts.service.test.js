@@ -395,18 +395,20 @@ test("getCut returns the frozen snapshot as a report, without recomputing anythi
   assert.deepEqual([r.paidCut, r.variations, r.fingerprint], [null, null, null]);
 });
 
-test("getCut builds the SIESA rows from the snapshot: zero-hour rows skipped, rows without branch are errors", async () => {
+test("getCut builds the SIESA rows from the snapshot: zero-hour rows skipped, every row uses branch 001, rows without a store are exported", async () => {
   const { service } = build(SNAP);
   const r = await service.getCut(ADMIN, 7, {});
   assert.equal(r.siesa.headers.length, 20);
   assert.deepEqual(r.siesa.rows.map((x) => [x[0], x[1], x[2], x[6]]), [
-    [10010001, "003", 103, 8],
-    [10010003, "011", 103, 3],
+    [10010001, "001", 103, 8],
+    [10010003, "001", 103, 3],
+    [10010004, "001", 103, 1],
   ]);
-  assert.deepEqual(r.siesa.errors, [{ cedula: "10010004", nombre: "Sin Sede", code: "MISSING_BRANCH" }]);
+  assert.deepEqual(r.siesa.errors, []);
   const codes = r.warnings.map((w) => w.code);
   assert.ok(codes.includes("PARTIAL_COVERAGE"));
-  assert.deepEqual(r.warnings.find((w) => w.code === "MISSING_BRANCH").cedulas, ["10010004"]);
+  assert.equal(codes.includes("MISSING_BRANCH"), false);
+  assert.equal(r.rows.find((x) => x.cedula === "10010004").siesaCode, null, "the store reference stays on the row");
 });
 
 test("getCut permissions: canSaveCut false; canVoidCut only for an admin and a PAGADO cut", async () => {

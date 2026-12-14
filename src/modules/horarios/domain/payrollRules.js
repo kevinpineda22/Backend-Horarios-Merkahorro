@@ -191,16 +191,20 @@ const siesaIdentifier = (value) => {
   return /^\d{1,15}$/.test(text) ? Number(text) : text;
 };
 
+// SUCURSAL column of the payroll file. Payroll lives in ONE Siesa branch: the payroll team uploads every employee
+// with 001 whatever their store (confirmed Dec 2026). The store stays on the report row (siesaCode) for reference.
+export const SIESA_PAYROLL_BRANCH = "001";
+
 /**
- * SIESA rows (20 cells each) for lines [{ cedula, siesaCode, weeks: [weekNovelties] }].
- * Concepts with <= 0 hours are skipped; the same cedula + branch + concept is summed.
+ * SIESA rows (20 cells each) for lines [{ cedula, weeks: [weekNovelties] }]. The branch is always SIESA_PAYROLL_BRANCH.
+ * Concepts with <= 0 hours are skipped; the same cedula + concept is summed.
  * The contract number column stays empty (SIESA picks the single active contract).
  */
 export function siesaTuples(lines) {
   const grouped = new Map();
   for (const line of lines) {
     const cedula = String(line.cedula ?? "").trim();
-    const branch = String(line.siesaCode ?? "").trim().padStart(3, "0");
+    const branch = SIESA_PAYROLL_BRANCH;
     for (const concept of SIESA_CONCEPTS) {
       const total = roundHours((line.weeks || []).reduce((acc, w) => acc + Number(w[concept.key] || 0), 0));
       if (total <= 0) continue;

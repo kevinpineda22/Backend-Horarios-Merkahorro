@@ -134,7 +134,7 @@ test("computes concepts, the response shape and the SIESA tuple of a Sunday shif
   assert.equal(row.weeks.length, 2);
   assert.deepEqual(r.totals, { employees: 1, extras: 0, nocturnas: 0, dominicales: 8, festivos: 0 });
   assert.equal(r.siesa.headers.length, 20);
-  assert.deepEqual(r.siesa.rows, [[10010001, "003", 103, "", "", "", 8, 0, "", "", "", "", "", "", "", "", "", "", "", ""]]);
+  assert.deepEqual(r.siesa.rows, [[10010001, "001", 103, "", "", "", 8, 0, "", "", "", "", "", "", "", "", "", "", "", ""]]);
   assert.deepEqual(r.siesa.errors, []);
   assert.deepEqual([r.paidCut, r.cut, r.variations], [null, null, null]);
   assert.deepEqual(r.permissions, { canSaveCut: true, canVoidCut: true }, "admin without a paid cut in the way");
@@ -221,7 +221,7 @@ test("branch falls back: directory sede -> shift snapshot -> sede catalog -> mis
   assert.deepEqual([rows["10040004"].siesaCode, rows["10040004"].branchSource], [null, null]);
 });
 
-test("A4: missing branch blocks only rows with hours to export; the row is left out of the SIESA rows", async () => {
+test("A4: a person with hours and no store is still exported with branch 001; no errors, no MISSING_BRANCH warning", async () => {
   const { service } = build({
     shifts: [
       sh("10030003", "sinCodigo", "2026-11-01", "08:00", "12:00", { code: null }),
@@ -230,9 +230,12 @@ test("A4: missing branch blocks only rows with hours to export; the row is left 
     directory: [emp("10030003", "sinCodigo", "Ana"), emp("10040004", "sinCodigo", "Beto"), emp("10050005", "sinCodigo", "Cris")],
   });
   const r = await report(service);
-  assert.deepEqual(r.siesa.errors, [{ cedula: "10030003", nombre: "Ana", code: "MISSING_BRANCH" }]);
-  assert.deepEqual(r.siesa.rows, []);
-  assert.deepEqual(warn(r, "MISSING_BRANCH").cedulas, ["10030003"]);
+  assert.deepEqual(r.siesa.errors, []);
+  assert.deepEqual(r.siesa.rows.map((t) => [t[0], t[1], t[2], t[6]]), [[10030003, "001", 103, 4]]);
+  assert.equal(warn(r, "MISSING_BRANCH"), undefined);
+  assert.equal(r.rows.find((x) => x.cedula === "10030003").siesaCode, null, "the store reference is kept on the report row");
+  assert.equal(r.rows.some((x) => x.cedula === "10050005" && x.totals.workedHours === 0), true);
+  assert.equal(r.siesa.rows.some((t) => t[0] === 10050005), false, "zero-hour people are still not exported");
 });
 
 test("zero-hour directory employees are listed with 0.00 and never exported", async () => {
@@ -355,7 +358,7 @@ test("planner-scoped report never leaks other sedes' cedulas into cedula warning
   assert.ok(warn(admin, "NOT_IN_DIRECTORY").cedulas.includes("10090009"));
   assert.ok(warn(admin, "SHIFT_OVERLAP_DEDUPED").cedulas.includes("10090009"));
   const r = await report(service, PLANNER);
-  for (const code of ["NOT_IN_DIRECTORY", "MISSING_BRANCH", "SHIFT_OVERLAP_DEDUPED"]) {
+  for (const code of ["NOT_IN_DIRECTORY", "SHIFT_OVERLAP_DEDUPED"]) {
     assert.equal(JSON.stringify(warn(r, code) ?? {}).includes("10090009"), false, code);
   }
   assert.equal(JSON.stringify(r.siesa).includes("10090009"), false);
