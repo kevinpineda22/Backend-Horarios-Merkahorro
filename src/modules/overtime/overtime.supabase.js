@@ -21,7 +21,7 @@ const toRow = (r) => ({
 });
 
 /** Overtime requests over `overtime_requests` (migrations 014 and 018: one team per request), plus the sede name for the e-mails. */
-export function createOvertimeRepo(client) {
+export function createOvertimeRepo(client, { logger = console } = {}) {
   const many = async (query) => {
     const { data, error } = await query;
     if (error) throw error;
@@ -46,12 +46,18 @@ export function createOvertimeRepo(client) {
       ),
 
     /** A concurrent second pending request of the same team and week loses on the unique index: 409, never a duplicate. */
-    async create({ sedeId, weekStart, teamKey = "CAJEROS", hours, motivo, requestedBy }) {
-      const { data, error } = await client
-        .from(TABLE)
-        .insert({ sede_id: sedeId, week_start: weekStart, team_key: teamKey, hours, motivo, requested_by: requestedBy })
-        .select(COLUMNS)
-        .single();
+    async create({ sedeId, weekStart, teamKey = "CAJEROS", hours, motivo, requestedBy, snapshot = null }) {
+      // The column (migration 021) is only named when there is a snapshot, so a request without one works before 021.
+      const insert = { sede_id: sedeId, week_start: weekStart, team_key: teamKey, hours, motivo, requested_by: requestedBy };
+      if (snapshot) insert.suggestion_snapshot = snapshot;
+      const attempt = (row) => client.from(TABLE).insert(row).select(COLUMNS).single();
+      let { data, error } = await attempt(insert);
+      // Backend deployed before migration 021: the column is missing. Ask without the suggestion rather than lose the request.
+      if (error && snapshot && (error.code === "PGRST204" || /suggestion_snapshot|column/i.test(String(error.message ?? "")))) {
+        logger?.warn?.("[overtime] suggestion_snapshot column missing (migration 021 not applied); request saved without it");
+        const { suggestion_snapshot: _dropped, ...withoutSnapshot } = insert;
+        ({ data, error } = await attempt(withoutSnapshot));
+      }
       if (error?.code === UNIQUE_VIOLATION) {
         throw createHttpError(409, "Ya hay una solicitud de horas extra pendiente para este equipo en esta semana.", "OVERTIME_REQUEST_PENDING");
       }
@@ -65,6 +71,13 @@ export function createOvertimeRepo(client) {
       let query = client.from(TABLE).select(COLUMNS);
       if (status) query = query.eq("status", status);
       return many(query.order("requested_at", { ascending: false }).limit(limit));
+    },
+
+    /** The suggestion frozen with the request (migration 021), or null. Read apart from COLUMNS so lists stay light and work before 021. */
+    async findSnapshot(id) {
+      const { data, error } = await client.from(TABLE).select("suggestion_snapshot").eq("id", id).maybeSingle();
+      if (error) throw error;
+      return data?.suggestion_snapshot ?? null;
     },
 
     findById: (id) => one(client.from(TABLE).select(COLUMNS).eq("id", id).maybeSingle()),

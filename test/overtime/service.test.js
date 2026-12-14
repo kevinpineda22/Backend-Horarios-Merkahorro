@@ -202,7 +202,7 @@ test("scheduler admins (super admins) see and decide Autorizaciones; planners do
 
 // ---------------------------------------------------------------- comparison (sugerido vs draft)
 
-async function withComparison({ stockers = new Set(), week = null, schedules = [], shifts = [], rows, weekError = null } = {}) {
+async function withComparison({ stockers = new Set(), week = null, schedules = [], shifts = [], rows, weekError = null, snapshot = null, snapshotError = null } = {}) {
   const base = setup({ rows: rows ?? [{ id: "r1", sedeId: "copacabana", weekStart: WEEK, teamKey: "CAJEROS", hours: 6, motivo: "m", status: "PENDIENTE", requestedBy: PLANNER.id, requestedAt: "2026-11-16T15:00:00.000Z" }] });
   const calls = [];
   const warnings = [];
@@ -210,6 +210,7 @@ async function withComparison({ stockers = new Set(), week = null, schedules = [
   const repo = {
     async findSede(id) { return id === "copacabana" ? { sedeId: id, nombre: "Principal Copacabana" } : null; },
     async findById(id) { return state.rows.find((r) => r.id === id) ?? null; },
+    async findSnapshot() { if (snapshotError) throw snapshotError; return snapshot; },
   };
   const service = createOvertimeService({
     repo,
@@ -307,4 +308,39 @@ test("comparison: the meat team uses unit CARNES and finds its schedule under ei
   assert.deepEqual(out.schedule, { id: "s2", status: "PUBLICADO" });
   assert.deepEqual(calls.find((c) => c[0] === "getWeek"), ["getWeek", "copacabana", WEEK, "CARNES"]);
   assert.deepEqual(calls.find((c) => c[0] === "listShifts"), ["listShifts", "s2"]);
+});
+
+// ---------------------------------------------------------------- comparison grid (per person, day by day)
+
+const SNAPSHOT = { recommendation: null, suggested: { cedulas: ["100"], shifts: [{ cedula: "100", fecha: WEEK, tipo: "TRABAJO", startTime: "07:00", endTime: "15:00", breakMinutes: 60, lunchStart: "11:00" }] } };
+
+test("comparison.grid: the stored suggestion against the current schedule rows, with names; existing fields stay", async () => {
+  const { service } = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: SHIFTS, snapshot: SNAPSHOT });
+  const out = await service.comparison(ANNY, "r1");
+  assert.equal(out.grid.available, true);
+  assert.deepEqual(out.grid.teamCedulas, ["100"]);
+  assert.deepEqual(out.grid.suggested, SNAPSHOT.suggested.shifts);
+  assert.deepEqual(out.grid.current, [{ cedula: "100", fecha: WEEK, tipo: "TRABAJO", startTime: "08:00", endTime: "09:00", breakMinutes: 0, lunchStart: null }]);
+  assert.deepEqual(out.grid.names, { 100: "Ana Pérez" });
+  assert.equal(out.summary.scheduledHours, 0.5);
+});
+
+test("comparison.grid: no stored suggestion, no schedule or an unreadable column -> available false, never an error", async () => {
+  const none = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: SHIFTS });
+  assert.deepEqual((await none.service.comparison(ANNY, "r1")).grid, { available: false, suggested: [], current: [] });
+  const noSchedule = await withComparison({ week: WEEK_VIEW, schedules: [], snapshot: SNAPSHOT });
+  assert.equal((await noSchedule.service.comparison(ANNY, "r1")).grid.available, false);
+  const broken = await withComparison({ week: WEEK_VIEW, schedules: [SCHEDULE], shifts: SHIFTS, snapshotError: new Error("column does not exist") });
+  const out = await broken.service.comparison(ANNY, "r1");
+  assert.equal(out.grid.available, false);
+  assert.equal(broken.warnings.length, 1);
+});
+
+test("request: a snapshot goes to the repo only when given", async () => {
+  const { service, state } = setup();
+  await service.request(planner, PLANNER, "copacabana", WEEK, { hours: 2, motivo: "a" });
+  assert.equal("snapshot" in state.rows[0], false);
+  const snapshot = { suggested: { shifts: [] } };
+  await service.request(planner, { ...PLANNER }, "copacabana", "2026-11-30", { hours: 2, motivo: "b", snapshot });
+  assert.deepEqual(state.rows[1].snapshot, snapshot);
 });

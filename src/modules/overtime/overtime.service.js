@@ -39,6 +39,28 @@ const weekText = (weekStart) => {
  *   schedulesRepo       listTeamSchedules(sedeId, weekStart) / listShifts(scheduleId) (the horarios repo)
  *   empleadosService    list(access) -> { data: [{ cedula, nombre }] }, only to put names on the people (cosmetic)
  */
+// "08:00:00" (Postgres time) -> "08:00".
+const hhmm = (t) => (t == null ? null : String(t).slice(0, 5));
+
+// One current shift as the publish snapshot keeps it (cedula, fecha, tipo, times, break, lunch).
+const toSnapshotRow = (r) => ({ cedula: r.cedula, fecha: r.fecha, tipo: r.tipo, startTime: hhmm(r.start_time ?? r.startTime), endTime: hhmm(r.end_time ?? r.endTime), breakMinutes: r.break_minutes ?? r.breakMinutes ?? 0, lunchStart: hhmm(r.lunch_start ?? r.lunchStart) });
+
+/**
+ * The per-person day-by-day grid: the suggestion stored with the request (`suggested`, plus the cashier team's `cedulas`)
+ * against the current schedule rows (`current`). available is false without a stored suggestion or without a schedule.
+ */
+export function buildGrid(snapshot, shifts) {
+  const suggested = snapshot?.suggested?.shifts;
+  if (!Array.isArray(suggested) || !Array.isArray(shifts)) return { available: false, suggested: [], current: [] };
+  return {
+    available: true,
+    teamCedulas: Array.isArray(snapshot.suggested.cedulas) ? snapshot.suggested.cedulas : null,
+    suggested: suggested.map(toSnapshotRow),
+    current: shifts.map(toSnapshotRow),
+  };
+}
+const gridCedulas = (grid) => new Set([...grid.suggested, ...grid.current].map((r) => String(r.cedula)));
+
 const ADMIN_SCOPE = Object.freeze({ role: "admin", sedeIds: null });
 
 export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo = null, sugeridoService = null, staffPort = null, schedulesRepo = null, empleadosService = null, approvers = DEFAULT_APPROVERS, appUrl = "https://merkahorro.com", logger = console }) {
@@ -142,6 +164,17 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
     return rows[0] ?? null;
   }
 
+  // The suggestion saved with the request; null for older requests or when the column is not there yet (never fatal).
+  async function storedSnapshot(id) {
+    if (!repo.findSnapshot) return null;
+    try {
+      return await repo.findSnapshot(id);
+    } catch (err) {
+      logger?.warn?.("[overtime] stored suggestion not available for the comparison:", err?.message);
+      return null;
+    }
+  }
+
   async function namesByCedula() {
     if (!empleadosService) return new Map();
     try {
@@ -168,7 +201,7 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
     },
 
     /** A leader (admin / planner of the sede) asks for extra overtime hours for one sede-week. */
-    async request(access, user, sedeId, weekStart, { hours, motivo, teamKey: rawTeamKey = TEAM_CAJEROS }) {
+    async request(access, user, sedeId, weekStart, { hours, motivo, teamKey: rawTeamKey = TEAM_CAJEROS, snapshot = null }) {
       const teamKey = overtimeTeamKey(rawTeamKey);
       if (!teamKey) throw createHttpError(400, "Las horas extra solo aplican al equipo de cajas y al de carnes.", "OVERTIME_TEAM_INVALID");
       if (!access || !WRITER_ROLES.includes(access.role)) throw createHttpError(403, "No tienes permisos para realizar esta acción.", "FORBIDDEN_ROLE");
@@ -178,7 +211,7 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
       if (await repo.findPending(sedeId, weekStart, teamKey)) {
         throw createHttpError(409, "Ya hay una solicitud de horas extra pendiente para este equipo en esta semana.", "OVERTIME_REQUEST_PENDING");
       }
-      const row = await repo.create({ sedeId, weekStart, teamKey, hours, motivo, requestedBy: user.id });
+      const row = await repo.create({ sedeId, weekStart, teamKey, hours, motivo, requestedBy: user.id, ...(snapshot ? { snapshot } : {}) });
       const profileOf = profileResolver();
       const request = await toDto(row, profileOf, sede.nombre);
       const who = request.requestedBy ?? user.email ?? "Un líder";
@@ -229,16 +262,19 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
       const row = await repo.findById(id);
       if (!row) throw createHttpError(404, "No encontramos esa solicitud.", "OVERTIME_REQUEST_NOT_FOUND");
       const team = teamOf(row);
-      const [sede, week, schedule] = await Promise.all([
+      const [sede, week, schedule, snapshot] = await Promise.all([
         repo.findSede(row.sedeId),
         sugeridoWeek(user, row.sedeId, row.weekStart, unitOfTeam(team)),
         scheduleOf(row.sedeId, row.weekStart, team),
+        storedSnapshot(row.id),
       ]);
       const shifts = schedule ? await schedulesRepo.listShifts(schedule.id) : null;
       // Stockers only matter for the cashiers; the meat counter has no registers (undefined = not applicable).
       const stockers = unitOfTeam(team) === UNIT_CAJAS && shifts ? await stockerCedulas() : undefined;
       const result = buildComparison({ weekStart: row.weekStart, week, shifts, requestedHours: row.hours, stockers });
-      const names = result.people.length ? await namesByCedula() : new Map();
+      const grid = buildGrid(snapshot, shifts);
+      const names = result.people.length || grid.available ? await namesByCedula() : new Map();
+      if (grid.available) grid.names = Object.fromEntries([...gridCedulas(grid)].map((c) => [c, names.get(normalizeCedula(c)) ?? null]));
       return {
         request: { id: row.id, sedeId: row.sedeId, sedeName: sede?.nombre ?? row.sedeId, weekStart: row.weekStart, teamKey: team, hours: Number(row.hours), status: row.status },
         unit: unitOfTeam(team),
@@ -247,6 +283,7 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
         schedule: schedule ? { id: schedule.id, status: schedule.state } : null,
         summary: result.summary,
         days: result.days,
+        grid,
         people: result.people.map((p) => ({ cedula: p.cedula, nombre: names.get(normalizeCedula(p.cedula)) ?? null, hours: p.hours, overtimeHours: p.overtimeHours })),
       };
     },

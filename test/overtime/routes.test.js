@@ -27,6 +27,16 @@ test("decision body: APROBADA or RECHAZADA, optional comment (blank = none)", ()
   assert.equal(decisionBodySchema.safeParse({ decision: "PENDIENTE" }).success, false);
 });
 
+test("request body: the suggestion snapshot is optional and lenient (malformed or oversized is dropped, never a 400)", () => {
+  const snapshot = { recommendation: null, suggested: { cedulas: ["1001001"], shifts: [{ cedula: "1001001", fecha: "2026-11-23", tipo: "TRABAJO", startTime: "08:00", endTime: "16:00" }] } };
+  assert.deepEqual(requestBodySchema.parse({ hours: 4, motivo: "m", snapshot }).snapshot.suggested.cedulas, ["1001001"]);
+  assert.equal(requestBodySchema.parse({ hours: 4, motivo: "m", snapshot: { suggested: { shifts: "nope" } } }).snapshot, null);
+  assert.equal(requestBodySchema.parse({ hours: 4, motivo: "m", snapshot: "x" }).snapshot, null);
+  const big = { suggested: { shifts: Array.from({ length: 1500 }, (_, i) => ({ cedula: "1001001", fecha: "2026-11-23", tipo: "TRABAJO", startTime: "08:00", endTime: "16:00", cargo: `c${i}`.padEnd(120, "x"), observacion: "o".repeat(100) })) } };
+  assert.ok(JSON.stringify(big).length > 200 * 1024);
+  assert.equal(requestBodySchema.parse({ hours: 4, motivo: "m", snapshot: big }).snapshot, null);
+});
+
 // ---------------------------------------------------------------- routes
 
 const TOKENS = { "t-planner": U("2"), "t-anny": U("5"), "t-stranger": U("7") };
@@ -125,6 +135,43 @@ test("repo: rows to camelCase with numeric hours; a duplicate pending request is
   );
 });
 
+test("repo.create: names suggestion_snapshot only when there is a snapshot; findSnapshot reads just that column", async () => {
+  const without = fakeClient([{ data: ROW, error: null }]);
+  await createOvertimeRepo(without.client).create({ sedeId: "s", weekStart: "w", hours: 1, motivo: "m", requestedBy: "u" });
+  assert.ok(!JSON.stringify(without.log).includes("suggestion_snapshot"));
+  const snapshot = { suggested: { shifts: [] } };
+  const withSnap = fakeClient([{ data: ROW, error: null }]);
+  await createOvertimeRepo(withSnap.client).create({ sedeId: "s", weekStart: "w", hours: 1, motivo: "m", requestedBy: "u", snapshot });
+  const insert = withSnap.log.find((c) => c[0] === "insert")[1];
+  assert.deepEqual(insert.suggestion_snapshot, snapshot);
+  const read = fakeClient([{ data: { suggestion_snapshot: snapshot }, error: null }]);
+  assert.deepEqual(await createOvertimeRepo(read.client).findSnapshot("id"), snapshot);
+  assert.ok(has(read.log, "select", "suggestion_snapshot"));
+  assert.equal(await createOvertimeRepo(fakeClient([{ data: null, error: null }]).client).findSnapshot("id"), null);
+});
+
+test("repo.create: a missing suggestion_snapshot column (migration 021 not applied) retries once without it; other errors do not", async () => {
+  const warnings = [];
+  const snapshot = { suggested: { shifts: [] } };
+  const retry = fakeClient([{ data: null, error: { code: "PGRST204", message: "Could not find the 'suggestion_snapshot' column" } }, { data: ROW, error: null }]);
+  const created = await createOvertimeRepo(retry.client, { logger: { warn: (m) => warnings.push(m) } }).create({ sedeId: "s", weekStart: "w", hours: 1, motivo: "m", requestedBy: "u", snapshot });
+  assert.equal(created.id, ROW.id);
+  const inserts = retry.log.filter((c) => c[0] === "insert").map((c) => c[1]);
+  assert.equal(inserts.length, 2);
+  assert.ok("suggestion_snapshot" in inserts[0]);
+  assert.ok(!("suggestion_snapshot" in inserts[1]));
+  assert.equal(warnings.length, 1);
+  const other = fakeClient([{ data: null, error: { code: "42501", message: "permission denied" } }]);
+  await assert.rejects(createOvertimeRepo(other.client, { logger: null }).create({ sedeId: "s", weekStart: "w", hours: 1, motivo: "m", requestedBy: "u", snapshot }));
+  assert.equal(other.log.filter((c) => c[0] === "insert").length, 1);
+});
+
+test("request body: the stored snapshot keeps only { suggested: { cedulas, shifts } } with the grid's fields", () => {
+  const body = { hours: 4, motivo: "m", snapshot: { recommendation: { runVersion: 1, slots: [] }, suggested: { cedulas: ["1001001"], shifts: [{ cedula: "1001001", fecha: "2026-11-23", tipo: "TRABAJO", startTime: "08:00", endTime: "16:00", breakMinutes: 60, lunchStart: "12:00", cargo: "CAJERA", observacion: "x" }] } } };
+  assert.deepEqual(requestBodySchema.parse(body).snapshot, { suggested: { cedulas: ["1001001"], shifts: [{ cedula: "1001001", fecha: "2026-11-23", tipo: "TRABAJO", startTime: "08:00", endTime: "16:00", breakMinutes: 60, lunchStart: "12:00" }] } });
+  assert.equal(requestBodySchema.parse({ hours: 4, motivo: "m", snapshot: { recommendation: null } }).snapshot, null);
+});
+
 test("repo.decide: only a PENDIENTE row; null when another approver decided first", async () => {
   const ok = fakeClient([{ data: [{ ...ROW, status: "APROBADA", decided_by: U("5"), decided_at: "2026-11-16T16:00:00+00:00" }], error: null }]);
   const row = await createOvertimeRepo(ok.client).decide({ id: U("9"), status: "APROBADA", decidedBy: U("5"), comment: null });
@@ -134,6 +181,19 @@ test("repo.decide: only a PENDIENTE row; null when another approver decided firs
 });
 
 // ---------------------------------------------------------------- mailer
+
+test("migration 021: nullable jsonb suggestion_snapshot, idempotent, with rollback (backup first) and verification", () => {
+  const sql = flat(read("migrations/021_overtime_request_suggestion.sql"));
+  assert.ok(sql.includes("alter table overtime_requests add column if not exists suggestion_snapshot jsonb;"));
+  assert.doesNotMatch(sql, /not null/);
+  assert.match(read("migrations/021_overtime_request_suggestion.sql"), /apply this migration BEFORE deploying the backend/i);
+  const d = flat(read("migrations/rollback/021_overtime_request_suggestion.down.sql"));
+  assert.ok(d.indexOf("overtime_requests_backup_021") < d.indexOf("drop column suggestion_snapshot"));
+  const v = flat(read("verification/021_overtime_request_suggestion_verify.sql")).trim();
+  assert.match(v, /^begin;/);
+  assert.match(v, /rollback;$/);
+  assert.ok(v.includes("all checks passed"));
+});
 
 test("mailer: disabled without credentials; with them it sends from EMAIL_USER to every recipient", async () => {
   await assert.rejects(createMailer({}).send({ to: ["a@x.co"], subject: "s", html: "h" }), (e) => e.code === "MAIL_NOT_CONFIGURED");

@@ -125,6 +125,9 @@ const suggestedSnapshot = z.object({
   shifts: z.array(shiftIn).max(MAX_SHIFTS, `No puedes enviar más de ${MAX_SHIFTS} turnos`),
 });
 
+// The snapshot object on its own (recommendation + suggested), shared with the overtime request body.
+export const publishSnapshotSchema = z.object({ recommendation: recommendationSnapshot.nullish(), suggested: suggestedSnapshot.nullish() });
+
 export const publishBodySchema = z.object({
   expectedVersion: z
     .number({ required_error: "expectedVersion es obligatorio", invalid_type_error: "expectedVersion debe ser un número" })
