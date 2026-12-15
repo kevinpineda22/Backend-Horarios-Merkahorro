@@ -8,6 +8,7 @@ import { canAccessSede } from "../../shared/http/authorize.js";
 import { getHoliday } from "../sugerido/domain/calendar.js";
 import { addDays, bogotaToday, diffDays, isoDow, mondayOf } from "../sugerido/domain/dates.js";
 import { MAX_PERIOD_WEEKS, defaultPeriod, periodError, periodWeeks } from "./domain/payrollPeriod.js";
+import { attributeWeekExtras } from "./domain/extrasAttribution.js";
 import {
   PAYROLL_ENGINE_VERSION,
   SIESA_HEADERS,
@@ -305,7 +306,12 @@ export function createPayrollService({
   }
 
   // Live computation shared by the report and the cut save (which needs the unfiltered rows).
-  async function compute(access, query) {
+  // `withTrace` (overtime report): also returns, per employee, the engine's own per-shift attribution of every minute.
+  // `lean` (overtime report only) skips what cannot change a person's weekly extras: the draft shifts, the schedule states and
+  // the paid cut only feed warnings, the loans only pick the SIESA branch, the sede catalog only the SIESA code. The
+  // shifts, the directory (name, cargo) and the novedades (they discount work) are always loaded. `directory` may be
+  // preloaded so several windows share one directory read.
+  async function compute(access, query, { withTrace = false, lean = false, directory: preloadedDirectory = null } = {}) {
   const selection = selectionOf(query);
   assertCanRead(access, selection);
   const today = bogotaToday(now());
@@ -315,14 +321,14 @@ export function createPayrollService({
   const [shiftRows, draftShifts, schedules, sedes, directory, paidCut, novedades, lastWeekLoans] = await Promise.all([
     // Published schedules only (the repo filters in the database); the day before `from` covers midnight spill.
     repo.listShiftsInRange({ from: addDays(from, -1), to }),
-    repo.listDraftWorkShifts ? repo.listDraftWorkShifts({ from, to }) : [],
-    repo.listSchedulesInRange({ fromWeek: from, toWeek: weeks[weeks.length - 1].weekStart }),
-    repo.listSedes(),
-    loadDirectory(),
-    repo.findPaidCutOverlapping ? repo.findPaidCutOverlapping(from, to) : null,
+    !lean && repo.listDraftWorkShifts ? repo.listDraftWorkShifts({ from, to }) : [],
+    lean ? [] : repo.listSchedulesInRange({ fromWeek: from, toWeek: weeks[weeks.length - 1].weekStart }),
+    lean ? [] : repo.listSedes(),
+    preloadedDirectory ?? loadDirectory(),
+    !lean && repo.findPaidCutOverlapping ? repo.findPaidCutOverlapping(from, to) : null,
     loadNovedades(from, to),
     // Errors propagate on purpose: a silent fallback would send a loaned person with the wrong branch.
-    loansRepo ? loansRepo.listActiveByWeek(weeks[weeks.length - 1].weekStart) : [],
+    !lean && loansRepo ? loansRepo.listActiveByWeek(weeks[weeks.length - 1].weekStart) : [],
   ]);
   // Active loans of the period's LAST week (one per cedula and week; the latest wins, like the old scheduler).
   const loanHost = new Map(lastWeekLoans.map((l) => [l.cedula, l.hostSedeId]));
@@ -341,11 +347,14 @@ export function createPayrollService({
   const ctx = { from, to, holidays, catalog, loanHost, directory, novedades };
   const all = [];
   const absences = []; // SHIFT_ON_ABSENCE items (every sede; scoped below)
+  const traced = []; // { row, shifts, trace } per employee, only with `withTrace`
   const universe = new Set([...shiftsByCedula.keys(), ...directory.byCedula.keys()]);
   for (const cedula of universe) {
-    const built = buildEmployee(cedula, shiftsByCedula.get(cedula) ?? [], ctx);
+    const trace = withTrace ? {} : null;
+    const built = buildEmployee(cedula, shiftsByCedula.get(cedula) ?? [], ctx, trace);
     if (!built) continue;
     const { row, absentDays, blocks, shifts, last, person } = built;
+    if (withTrace) traced.push({ row, shifts, trace });
     for (const day of absentDays) {
       const block = blocks.find((b) => b.fecha === day.fecha);
       // The sede of that day's shift; a night shift from the day before; else the person's last sede of the period.
@@ -434,12 +443,49 @@ export function createPayrollService({
     fingerprint: isAdmin && !selection ? fingerprintOf(all, holidays.list) : null,
     permissions: { canSaveCut: isAdmin && !paidCut, canVoidCut: isAdmin },
   };
-  return { dto, all, directoryAvailable: directory.available, unpublished };
+  return { dto, all, directoryAvailable: directory.available, unpublished, traced };
   }
 
   return {
     async report(access, query = {}) {
       return (await compute(access, query)).dto;
+    },
+
+    /** The directory, read once, to share it among the windows of one report (see scheduledExtras). */
+    prepareScheduledExtras(access) {
+      assertAdmin(access);
+      return loadDirectory();
+    },
+
+    /**
+     * Admin scope only (the overtime report calls it with ADMIN_SCOPE; the approvers have no payroll access themselves).
+     * The overtime of PUBLISHED schedules in [from, to] exactly as the payroll report computes it (same compute, same
+     * employeeNovelties, so `extras` are the report's weekly hours above 42 h), but split by where it was scheduled.
+     * Returns { period, items } with one item per person, week, sede and team that produced overtime:
+     *   { cedula, nombre, cargo, weekStart, sedeId, teamKey, extras, workedHours }
+     * Attribution: in a week the engine walks the worked minutes in chronological order and the minutes beyond 42 h are
+     * the extras; the engine records which shift owns every minute (the `trace` of employeeNovelties). A person's weekly
+     * extras are split among the (sede, team of the schedule) of the shifts that own those minutes, in proportion to the
+     * minutes, in whole cents so the parts add up to the payroll week's `extras` exactly. `workedHours` are the hours the
+     * person worked in that sede-team that week. Weeks are independent in the engine, so a period can be asked in
+     * several windows of whole weeks and merged. Item sede is where the shift was scheduled, NOT the person's home store.
+     * NOTE: the attribution is cross-schedule and chronological (the minutes past 42 h in the week, whatever schedule holds
+     * them), so a person split across sedes or teams can show a different "over" figure than the per-schedule check the
+     * leader saw when publishing (that one only counts the rows of its own schedule).
+     */
+    async scheduledExtras(access, { from, to } = {}, { directory = null } = {}) {
+      assertAdmin(access);
+      if (periodError(from, to)) throw invalidPeriod();
+      const { traced } = await compute(access, { from, to }, { withTrace: true, lean: true, directory });
+      const items = [];
+      for (const { row, shifts, trace } of traced) {
+        row.weeks.forEach((week, w) => {
+          if (!(week.extras > 0)) return;
+          const parts = attributeWeekExtras({ week, shifts, attribution: trace.weeks[w].attribution, onFallback: (message) => console.warn(`[payroll] ${message}`) });
+          for (const g of parts) items.push({ cedula: row.cedula, nombre: row.nombre, cargo: row.cargo, weekStart: week.weekStart, ...g });
+        });
+      }
+      return { period: { from, to }, items };
     },
 
     /**

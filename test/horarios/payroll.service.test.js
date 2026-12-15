@@ -633,3 +633,30 @@ test("403 FORBIDDEN_SEDE when any requested sede is not accessible, before any r
   assert.equal(calls.shifts.length, 0);
   await rejects(report(service, PLANNER, { sedeId: "copacabana", sedeIds: ["bello"] }), 403, "FORBIDDEN_SEDE");
 });
+
+test("scheduledExtras: per-person totals equal the report's extras, with drafts and loans around (the lean path skips them)", async () => {
+  const days = ["2026-10-26", "2026-10-27", "2026-10-28", "2026-10-29", "2026-10-30"];
+  const shifts = [
+    ...days.map((d) => sh("1001", "copacabana", d, "08:00", "16:00")),
+    sh("1001", "copacabana", "2026-10-31", "08:00", "14:00"), // 46 h: 4 h extra
+    ...days.map((d) => sh("1002", "bello", d, "07:00", "17:00")), // 50 h: 8 h extra
+  ];
+  const { service, calls } = build({
+    shifts,
+    drafts: [{ sede_id: "bello", fecha: "2026-10-26", team_key: "CAJEROS" }],
+    directory: [emp("1001", "copacabana"), emp("1002", "bello")],
+    loans: [{ cedula: "1001", weekStart: "2026-11-02", hostSedeId: "bello" }],
+    licencias: [],
+  });
+  const full = await report(service);
+  const lean = await service.scheduledExtras(ADMIN, { from: FROM, to: TO });
+  const byCedula = {};
+  for (const i of lean.items) byCedula[i.cedula] = Math.round(((byCedula[i.cedula] ?? 0) + i.extras) * 100) / 100;
+  const expected = Object.fromEntries(full.rows.filter((r) => r.totals.extras > 0).map((r) => [r.cedula, r.totals.extras]));
+  assert.deepEqual(byCedula, expected);
+  assert.deepEqual(expected, { 1001: 4, 1002: 8 });
+  const draftCalls = calls.drafts.length;
+  await service.scheduledExtras(ADMIN, { from: FROM, to: TO });
+  assert.equal(calls.drafts.length, draftCalls, "no draft shifts read by the lean path");
+  await rejects(service.scheduledExtras(PLANNER, { from: FROM, to: TO }), 403, "FORBIDDEN_ROLE");
+});

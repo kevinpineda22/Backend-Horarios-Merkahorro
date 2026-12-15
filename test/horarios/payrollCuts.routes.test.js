@@ -183,6 +183,8 @@ test("UNPUBLISHED_WEEKS_IN_PERIOD keeps its 409, code and details", () =>
 test("src/routes.js hands the profiles repository to the payroll service (names of who saved or voided)", async () => {
   const { readFileSync } = await import("node:fs");
   const src = readFileSync(new URL("../../src/routes.js", import.meta.url), "utf8");
+  // ONE payroll service, built once and shared with the overtime report; the payroll mount uses it.
+  assert.match(src, /const payrollService = createPayrollService\(\{[^}]*profilesRepo: createProfilesRepo\(lazyClient\)/s);
   const mount = src.slice(src.indexOf('"/horarios/payroll":'), src.indexOf('"/horarios":'));
-  assert.match(mount, /createPayrollService\(\{[^}]*profilesRepo: createProfilesRepo\(lazyClient\)/s);
+  assert.match(mount, /service: payrollService/);
 });

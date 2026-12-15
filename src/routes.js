@@ -80,6 +80,15 @@ const loansRepo = createEmployeeLoansRepo(lazyClient);
 // ONE sugerido service for /sugerido and for the overtime comparison, so they share its registers cache.
 const sugeridoService = buildSugeridoService({ client: lazyClient, empleadosService, getPool, loansRepo });
 
+// ONE payroll service for /horarios/payroll and for the overtime report (its engine gives the scheduled overtime).
+const payrollService = createPayrollService({
+  repo: createPayrollRepo(lazyClient),
+  empleadosService,
+  profilesRepo: createProfilesRepo(lazyClient),
+  novedadesRepo: createNovedadesRepo(lazyClient),
+  loansRepo,
+});
+
 export default createRoutes({
   modules: {
     // PUBLIC (no authenticate): employees look up their published shifts by cedula. Rate limited, minimal projection.
@@ -131,6 +140,7 @@ export default createRoutes({
         staffPort: createStaffPort(empleadosService, createSuggestionsRepo(lazyClient), loansRepo),
         schedulesRepo: createHorariosRepo(lazyClient),
         empleadosService,
+        payrollService,
         profilesRepo: createProfilesRepo(lazyClient),
         mailer: createMailer(),
         approvers: parseApprovers(process.env.OVERTIME_APPROVERS),
@@ -140,13 +150,7 @@ export default createRoutes({
     "/horarios/payroll": createPayrollRouter({
       authenticate,
       accessRepo,
-      service: createPayrollService({
-        repo: createPayrollRepo(lazyClient),
-        empleadosService,
-        profilesRepo: createProfilesRepo(lazyClient),
-        novedadesRepo: createNovedadesRepo(lazyClient),
-        loansRepo,
-      }),
+      service: payrollService,
     }),
     "/horarios": createHorariosRouter({
       authenticate,

@@ -6,6 +6,7 @@ import { decisionEmail, requestEmail } from "./overtimeEmail.js";
 import { buildComparison } from "./domain/comparison.js";
 import { normalizeCedula } from "../../shared/cedula.js";
 import { UNIT_CAJAS, UNIT_CARNES } from "../sugerido/domain/units.js";
+import { assertReportRange, buildGroups, chunkWeeks, totalsOf } from "./domain/report.js";
 
 // Extra overtime requests (migrations 014 and 018). The cashier team and the meat counter team of a sede each have 10 h of
 // overtime a week (a request carries its team; approved hours only raise the budget of THAT team); when a leader needs more,
@@ -38,6 +39,9 @@ const weekText = (weekStart) => {
  *   staffPort           listStockerCedulas() -> Set of cedulas (cajero-surtidor); a failure degrades to "everybody counts"
  *   schedulesRepo       listTeamSchedules(sedeId, weekStart) / listShifts(scheduleId) / findSuggestion(scheduleId) (the horarios repo)
  *   empleadosService    list(access) -> { data: [{ cedula, nombre }] }, only to put names on the people (cosmetic)
+ * Port of the report of scheduled overtime (the approvers have no payroll access; the service asks with the admin scope):
+ *   payrollService      scheduledExtras(access, { from, to }) -> { items } (the payroll engine, see payroll.service.js)
+ *   repo                listForReport({ from, to, sedeIds }) / listSedes()
  */
 // "08:00:00" (Postgres time) -> "08:00".
 const hhmm = (t) => (t == null ? null : String(t).slice(0, 5));
@@ -63,9 +67,10 @@ export function buildGrid(snapshot, shifts, { source = null, savedAt = null } = 
 }
 const gridCedulas = (grid) => new Set([...grid.suggested, ...grid.current].map((r) => String(r.cedula)));
 
+const REPORT_CONCURRENCY = 2;
 const ADMIN_SCOPE = Object.freeze({ role: "admin", sedeIds: null });
 
-export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo = null, sugeridoService = null, staffPort = null, schedulesRepo = null, empleadosService = null, approvers = DEFAULT_APPROVERS, appUrl = "https://merkahorro.com", logger = console }) {
+export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo = null, sugeridoService = null, staffPort = null, schedulesRepo = null, empleadosService = null, payrollService = null, approvers = DEFAULT_APPROVERS, appUrl = "https://merkahorro.com", logger = console }) {
   const approverSet = new Set(approvers.map((e) => e.toLowerCase()));
   // Only a confirmed e-mail counts: someone who signs up with an approver's address without confirming it is not one.
   const isApprover = (user) => Boolean(user?.email) && user.emailConfirmed !== false && approverSet.has(String(user.email).toLowerCase());
@@ -304,6 +309,45 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
         grid,
         people: result.people.map((p) => ({ cedula: p.cedula, nombre: names.get(normalizeCedula(p.cedula)) ?? null, hours: p.hours, overtimeHours: p.overtimeHours })),
       };
+    },
+
+    /**
+     * Report of the overtime the leaders SCHEDULED in PUBLISHED schedules against what was authorized. Same audience as
+     * listForApprovers (403 NOT_AN_APPROVER). The scheduled numbers come from the payroll engine
+     * (payrollService.scheduledExtras), so they equal the payroll report's; the approvers never get payroll access, only
+     * this aggregate. Range: whole weeks Monday-Sunday, at most 26; asked to the engine in windows of at most 8 weeks
+     * (its limit per call; the weekly overtime is computed week by week, so the windows merge without error).
+     * Team filter (CAJEROS or the meat counter): an overtime hour belongs to the team of the schedule of the shift that
+     * produced it (see payroll.service scheduledExtras), the same team the requests carry.
+     */
+    async report(user, { from, to, sedeIds = null, teamKey = null } = {}) {
+      await assertApprover(user);
+      assertReportRange(from, to);
+      if (!payrollService?.scheduledExtras) throw createHttpError(503, "El reporte no está disponible en este momento.", "OVERTIME_REPORT_UNAVAILABLE");
+      const team = teamKey ? overtimeTeamKey(teamKey) : null;
+      if (teamKey && !team) throw createHttpError(400, "Las horas extra solo aplican al equipo de cajas y al de carnes.", "OVERTIME_TEAM_INVALID");
+      const sedeSet = sedeIds?.length ? new Set(sedeIds) : null;
+
+      // One directory read for the whole report; the windows (at most 4) run two at a time and merge in window order.
+      const directory = (await payrollService.prepareScheduledExtras?.(ADMIN_SCOPE)) ?? null;
+      const windows = chunkWeeks(from, to);
+      const answers = new Array(windows.length);
+      let next = 0;
+      const worker = async () => {
+        while (next < windows.length) {
+          const i = next++;
+          answers[i] = await payrollService.scheduledExtras(ADMIN_SCOPE, windows[i], { directory });
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(REPORT_CONCURRENCY, windows.length) }, worker));
+      const items = answers.flatMap((a) => a.items);
+      const [requests, catalog] = await Promise.all([repo.listForReport({ from, to, sedeIds: sedeSet ? [...sedeSet] : null }), repo.listSedes()]);
+
+      const sedeNames = new Map(catalog.map((s) => [s.sedeId, s.nombre]));
+      const groups = buildGroups({ items, requests, sedeIds: sedeSet, team, sedeNames });
+      const shownSedes = sedeSet ? [...sedeSet] : [...new Set(groups.map((g) => g.sedeId))];
+      const sedes = shownSedes.map((id) => ({ id, nombre: sedeNames.get(id) ?? id })).sort((a, b) => (a.nombre < b.nombre ? -1 : a.nombre > b.nombre ? 1 : 0));
+      return { from, to, sedes, totals: totalsOf(groups), groups };
     },
 
     /** One approver's decision. Only a PENDIENTE request can be decided (a race resolves to 409 for the second one). */

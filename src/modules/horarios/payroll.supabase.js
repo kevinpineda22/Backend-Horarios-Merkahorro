@@ -58,20 +58,21 @@ export function createPayrollRepo(client) {
     /**
      * Every shift of every sede and tipo with fecha in [from, to] whose schedule is PUBLICADO; paged so nothing
      * is truncated. The filter is an inner embed over the (schedule_id, sede_id) FK, so BORRADOR shifts never
-     * reach payroll. The embed is stripped from the rows: callers get plain shift rows.
+     * reach payroll. The embed is stripped from the rows: callers get plain shift rows plus `team_key`, the team of
+     * the schedule the shift belongs to (the engine ignores it; the overtime report attributes extras with it).
      */
     async listShiftsInRange({ from, to, cedula }) {
       const rows = await fetchAll(() => {
         let query = client
           .from("shifts")
-          .select(`${SHIFT_COLUMNS}, sede_week_schedules!inner(state)`)
+          .select(`${SHIFT_COLUMNS}, sede_week_schedules!inner(state, team_key)`)
           .eq("sede_week_schedules.state", "PUBLICADO")
           .gte("fecha", from)
           .lte("fecha", to);
         if (cedula !== undefined) query = query.eq("cedula", cedula); // optional: one employee (audit detail)
         return query.order("id", { ascending: true });
       });
-      return rows.map(({ sede_week_schedules: _schedule, ...shift }) => shift);
+      return rows.map(({ sede_week_schedules: schedule, ...shift }) => ({ ...shift, team_key: schedule?.team_key ?? "CAJEROS" }));
     },
 
     /**

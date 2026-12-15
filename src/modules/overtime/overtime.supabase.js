@@ -1,4 +1,5 @@
 import { createHttpError } from "../../shared/http/HttpError.js";
+import { fetchAll } from "../horarios/horarios.supabase.js";
 
 const TABLE = "overtime_requests";
 const COLUMNS = "id, sede_id, week_start, team_key, hours, motivo, status, requested_by, requested_at, decided_by, decided_at, decision_comment";
@@ -78,6 +79,27 @@ export function createOvertimeRepo(client, { logger = console } = {}) {
       const { data, error } = await client.from(TABLE).select("suggestion_snapshot").eq("id", id).maybeSingle();
       if (error) throw error;
       return data?.suggestion_snapshot ?? null;
+    },
+
+    /**
+     * Every request with week_start in [from, to] (any status), optionally of some sedes. Paged (no 100 cap): the
+     * report of 26 weeks and many sedes exceeds PostgREST's 1000-row page.
+     */
+    async listForReport({ from, to, sedeIds = null }) {
+      if (sedeIds && sedeIds.length === 0) return [];
+      const rows = await fetchAll(() => {
+        let query = client.from(TABLE).select(COLUMNS).gte("week_start", from).lte("week_start", to);
+        if (sedeIds) query = query.in("sede_id", sedeIds);
+        return query.order("week_start", { ascending: true }).order("requested_at", { ascending: true }).order("id", { ascending: true });
+      });
+      return rows.map(toRow);
+    },
+
+    /** The sede catalog with names (the report labels its groups). */
+    async listSedes() {
+      const { data, error } = await client.from("sugerido_sedes").select("sede_id, nombre").order("sede_id", { ascending: true });
+      if (error) throw error;
+      return (data ?? []).map((s) => ({ sedeId: s.sede_id, nombre: s.nombre ?? s.sede_id }));
     },
 
     findById: (id) => one(client.from(TABLE).select(COLUMNS).eq("id", id).maybeSingle()),

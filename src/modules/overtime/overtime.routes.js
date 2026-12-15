@@ -4,7 +4,7 @@ import { asyncHandler } from "../../shared/http/asyncHandler.js";
 import { validate } from "../../shared/http/validate.js";
 import { loadAccess, requireRole, requireSede } from "../../shared/http/authorize.js";
 import { isoDow, toEpochDay } from "../sugerido/domain/dates.js";
-import { TEAM_CAJEROS, overtimeTeamKey } from "../horarios/domain/teams.js";
+import { TEAM_CAJEROS, TEAM_MEAT, overtimeTeamKey } from "../horarios/domain/teams.js";
 import { MAX_SNAPSHOT_BYTES, suggestionSnapshotSchema } from "../horarios/horarios.schemas.js";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -57,6 +57,38 @@ export const listQuerySchema = z.object({
   status: z.enum(["PENDIENTE", "APROBADA", "RECHAZADA"]).optional(),
 });
 
+// Report of scheduled overtime. Only the shape is checked here; the service decides whether [from, to] are whole weeks
+// (400 OVERTIME_REPORT_PERIOD_INVALID). `teamKey` is CAJEROS or CARNES (also the canonical key of the meat team).
+const reportTeamSchema = z
+  .string()
+  .transform((value) => {
+    const upper = value.trim().toUpperCase();
+    return upper === "CARNES" ? TEAM_MEAT : overtimeTeamKey(upper);
+  })
+  .refine((team) => team !== null, "El equipo debe ser CAJEROS o CARNES");
+
+export const reportQuerySchema = z.object({
+  from: z.string({ required_error: "La fecha inicial es obligatoria" }).regex(DATE_RE, "Fecha inicial inválida (YYYY-MM-DD)"),
+  to: z.string({ required_error: "La fecha final es obligatoria" }).regex(DATE_RE, "Fecha final inválida (YYYY-MM-DD)"),
+  sedeIds: z
+    .string()
+    .transform((raw, ctx) => {
+      const items = raw.split(",").map((s) => s.trim());
+      if (items.some((s) => s === "")) {
+        ctx.addIssue({ code: "custom", message: "Lista de sedes inválida" });
+        return z.NEVER;
+      }
+      const unique = [...new Set(items)];
+      if (unique.length > 50) {
+        ctx.addIssue({ code: "custom", message: "Máximo 50 sedes" });
+        return z.NEVER;
+      }
+      return unique;
+    })
+    .optional(),
+  teamKey: reportTeamSchema.optional(),
+});
+
 export const requestIdSchema = z.object({ id: z.string().uuid("Id inválido") });
 
 /**
@@ -99,6 +131,13 @@ export function createOvertimeRouter({ authenticate, accessRepo, service }) {
     "/requests",
     validate({ query: listQuerySchema }),
     asyncHandler(async (req, res) => res.json({ data: await service.listForApprovers(req.user, req.query) })),
+  );
+
+  // Scheduled overtime vs authorized, by sede-week-team. Same audience as the list above (the service answers 403).
+  router.get(
+    "/report",
+    validate({ query: reportQuerySchema }),
+    asyncHandler(async (req, res) => res.json({ data: await service.report(req.user, req.query) })),
   );
 
   // Approvers may have no sugerido_access row: only authenticate; the service checks they may decide (403 NOT_AN_APPROVER).

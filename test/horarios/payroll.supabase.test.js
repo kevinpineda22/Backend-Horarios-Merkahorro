@@ -47,7 +47,7 @@ test("listShiftsInRange reads every sede and tipo in [from, to], ordered by id, 
 test("listShiftsInRange keeps only PUBLICADO schedules (inner embed filter, spill day included) and strips the embed", async () => {
   const { log, client } = pagedFake(3);
   const rows = await createPayrollRepo(client).listShiftsInRange({ from: "2026-10-25", to: "2026-11-08" });
-  assert.match(log.find((c) => c[0] === "select")[1], /sede_week_schedules!inner\(state\)/);
+  assert.match(log.find((c) => c[0] === "select")[1], /sede_week_schedules!inner\(state, team_key\)/);
   assert.ok(has(log, "eq", "sede_week_schedules.state", "PUBLICADO"));
   assert.ok(has(log, "gte", "fecha", "2026-10-25"), "the range (with the from - 1 spill day) is untouched");
   assert.equal(rows.every((r) => !("sede_week_schedules" in r)), true);
@@ -105,4 +105,14 @@ test("listDraftWorkShifts flattens the team of the schedule into each row and st
     { sede_id: "copacabana", fecha: "2026-10-27", team_key: "CARGO:CARNICERO" },
     { sede_id: "copacabana", fecha: "2026-10-28", team_key: "CAJEROS" },
   ]);
+});
+
+test("listShiftsInRange flattens the team of the schedule into each row (CAJEROS when missing) and strips the embed", async () => {
+  const rows = [
+    { id: 1, sede_id: "a", fecha: "2026-10-27", sede_week_schedules: { state: "PUBLICADO", team_key: "CARGO:CARNICERO" } },
+    { id: 2, sede_id: "a", fecha: "2026-10-28", sede_week_schedules: { state: "PUBLICADO" } },
+  ];
+  const client = { from: () => ({ select: () => ({ eq: () => ({ gte: () => ({ lte: () => ({ order: () => ({ range: async () => ({ data: rows, error: null }) }) }) }) }) }) }) };
+  const out = await createPayrollRepo(client).listShiftsInRange({ from: "2026-10-26", to: "2026-11-01" });
+  assert.deepEqual(out.map((r) => [r.id, r.team_key, "sede_week_schedules" in r]), [[1, "CARGO:CARNICERO", false], [2, "CAJEROS", false]]);
 });

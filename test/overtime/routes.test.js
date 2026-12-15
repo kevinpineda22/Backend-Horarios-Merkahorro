@@ -52,6 +52,7 @@ async function withApp(fn) {
     async listForApprovers(user, query) { calls.push(["list", user.email, query]); return []; },
     async decide(user, id, body) { calls.push(["decide", user.email, id, body]); return { request: { id }, emailSent: true }; },
     async comparison(user, id) { calls.push(["comparison", user.email, id]); return { request: { id } }; },
+    async report(user, query) { calls.push(["report", user.email, query]); return { groups: [] }; },
   };
   const router = createOvertimeRouter({
     authenticate: createAuthenticate({ verifyToken: async (t) => (TOKENS[t] ? { id: TOKENS[t], email: EMAILS[TOKENS[t]] } : null) }),
@@ -109,6 +110,19 @@ test("routes: the comparison only authenticates (an approver without an access r
     assert.equal((await call("GET", `/requests/${U("9")}/comparison`, null)).status, 401);
   }));
 
+test("routes: the report only authenticates; from/to are required dates, sedeIds a list, teamKey CAJEROS or CARNES", () =>
+  withApp(async ({ call, calls }) => {
+    const ok = await call("GET", "/report?from=2026-11-02&to=2026-11-29&sedeIds=a,%20b,a&teamKey=carnes", "t-anny");
+    assert.equal(ok.status, 200);
+    assert.deepEqual(calls.at(-1), ["report", "analista@merkahorrosas.com", { from: "2026-11-02", to: "2026-11-29", sedeIds: ["a", "b"], teamKey: "CARGO:AUXILIAR DE CÁRNICOS" }]);
+    assert.equal((await call("GET", "/report?from=2026-11-02&to=2026-11-29&teamKey=cajeros", "t-anny")).status, 200);
+    assert.deepEqual(calls.at(-1)[2], { from: "2026-11-02", to: "2026-11-29", teamKey: "CAJEROS" });
+    for (const bad of ["", "?from=2026-11-02", "?from=ayer&to=2026-11-29", "?from=2026-11-02&to=2026-11-29&teamKey=CARGO:OTRO", "?from=2026-11-02&to=2026-11-29&sedeIds=a,,b"]) {
+      assert.equal((await call("GET", `/report${bad}`, "t-anny")).status, 400, bad);
+    }
+    assert.equal((await call("GET", "/report?from=2026-11-02&to=2026-11-29", null)).status, 401);
+  }));
+
 // ---------------------------------------------------------------- repo
 
 function fakeClient(results) {
@@ -125,6 +139,18 @@ function fakeClient(results) {
 }
 const ROW = { id: U("9"), sede_id: "copacabana", week_start: "2026-11-23", hours: "6.5", motivo: "m", status: "PENDIENTE", requested_by: U("2"), requested_at: "2026-11-16T15:00:00+00:00", decided_by: null, decided_at: null, decision_comment: null };
 const has = (log, ...call) => log.some((c) => JSON.stringify(c) === JSON.stringify(call));
+
+test("repo.listForReport: week range, optional sede list, paged (no 100 cap); listSedes reads names", async () => {
+  const { log, client } = fakeClient([{ data: [ROW], error: null }, { data: [{ sede_id: "a", nombre: "Sede A" }, { sede_id: "b", nombre: null }], error: null }]);
+  const repo = createOvertimeRepo(client);
+  const rows = await repo.listForReport({ from: "2026-11-02", to: "2026-11-29", sedeIds: ["copacabana"] });
+  assert.equal(rows.length, 1);
+  assert.ok(has(log, "gte", "week_start", "2026-11-02") && has(log, "lte", "week_start", "2026-11-29") && has(log, "in", "sede_id", ["copacabana"]));
+  assert.ok(log.some((c) => c[0] === "range" && c[1] === 0 && c[2] === 999), "paged with fetchAll");
+  assert.ok(!log.some((c) => c[0] === "limit"), "no row cap");
+  assert.deepEqual(await repo.listSedes(), [{ sedeId: "a", nombre: "Sede A" }, { sedeId: "b", nombre: "b" }]);
+  assert.deepEqual(await repo.listForReport({ from: "x", to: "y", sedeIds: [] }), []);
+});
 
 test("repo: rows to camelCase with numeric hours; a duplicate pending request is 409", async () => {
   const created = await createOvertimeRepo(fakeClient([{ data: ROW, error: null }]).client).create({ sedeId: "copacabana", weekStart: "2026-11-23", hours: 6.5, motivo: "m", requestedBy: U("2") });
