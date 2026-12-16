@@ -8,7 +8,8 @@ const toDto = (r) => ({
   motivo: r.motivo ?? null,
   createdBy: r.created_by,
   createdAt: r.created_at ? new Date(r.created_at).toISOString() : null,
-  // "exclude" = Solo surtidor / no programar en caja (011); "include" = programar en caja with another cargo (012).
+  // "exclude" = Solo surtidor / no programar en caja (011); "include" = programar en caja with another cargo (012);
+  // "include_meat" = programar en carnes with another cargo (024).
   kind: r.kind ?? "exclude",
 });
 

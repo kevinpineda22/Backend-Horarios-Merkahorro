@@ -4,8 +4,9 @@ import { canAccessSede } from "../../shared/http/authorize.js";
 import { HttpError, createHttpError } from "../../shared/http/HttpError.js";
 import { normalizeCedula } from "../../shared/cedula.js";
 import { normalizeSedeAlias as fold } from "../../shared/sedeAlias.js";
-import { isCashierCargo } from "../sugerido/repositories/staff.port.js";
+import { isCashierCargo, isMeatCargo } from "../sugerido/repositories/staff.port.js";
 
+const CHECK_VIOLATION = "23514";
 const DEFAULT_TTL_MS = 300000;
 // With the pre-contractual source down the directory is asked again sooner, so a blip does not last the whole TTL.
 const RETRY_TTL_MS = 60000;
@@ -27,7 +28,8 @@ const unavailable = () =>
  * Cashier marks are NOT part of the cached directory: they change on a click, so every list() reads the active ones
  * (one query) and decorates the rows it returns with `excluidoDeCaja` + `exclusion` ("Solo surtidor", migration 011)
  * and `incluidoEnCaja` + `inclusion` ("Programar en caja" with another cargo, migration 012). A person has at most one
- * active mark. Without an exclusionsRepo nobody is marked.
+ * active mark. `incluidoEnCarnes` + `inclusionCarnes` ("Programar en carnes", migration 024) is a third kind of the same
+ * table. Without an exclusionsRepo nobody is marked.
  */
 export function createEmpleadosService({
   client,
@@ -126,8 +128,9 @@ export function createEmpleadosService({
       await Promise.all(
         data.map(async (row) => {
           const mark = byCedula.get(row.cedula) ?? null;
-          const exclusion = mark?.kind === "include" ? null : mark;
+          const exclusion = mark && (mark.kind ?? "exclude") === "exclude" ? mark : null;
           const inclusion = mark?.kind === "include" ? mark : null;
+          const meatInclusion = mark?.kind === "include_meat" ? mark : null;
           // The widened view shows other sedes' people, never their operative (health) restriction nor the free-text
           // reason another leader wrote for a caja mark: only that the mark exists, by whom and when.
           const foreign = wide && !canAccessSede(access, row.sedeId);
@@ -142,6 +145,8 @@ export function createEmpleadosService({
             exclusion: Object.freeze(await markDto(exclusion)),
             incluidoEnCaja: inclusion !== null,
             inclusion: Object.freeze(await markDto(inclusion)),
+            incluidoEnCarnes: meatInclusion !== null,
+            inclusionCarnes: Object.freeze(await markDto(meatInclusion)),
           });
         }),
       ),
@@ -170,6 +175,10 @@ export function createEmpleadosService({
     if (on && kind === "include" && isCashierCargo(employee.cargo) && employee.precontractual !== true) {
       throw createHttpError(409, "Esta persona ya tiene cargo de caja.", "CARGO_YA_ES_CAJA");
     }
+    // Same for the meat counter: a meat cargo already counts in the meat team (unless she is pre-contractual).
+    if (on && kind === "include_meat" && isMeatCargo(employee.cargo) && employee.precontractual !== true) {
+      throw createHttpError(409, "Esta persona ya tiene cargo de carnes.", "CARGO_YA_ES_CARNES");
+    }
     if (on && kind === "exclude" && employee.precontractual === true) {
       throw createHttpError(409, "Esta persona aún no tiene contrato: solo se programa si la marcas para caja.", "PRECONTRACTUAL");
     }
@@ -195,6 +204,10 @@ export function createEmpleadosService({
           .create({ cedula, sedeId: existing.sedeId ?? null, motivo: existing.motivo ?? null, userId: existing.createdBy ?? user.id, kind: existingKind })
           .catch(() => {});
       }
+      // Migration 024 not applied yet: the kind check of the table rejects 'include_meat'. Nothing was stored.
+      if (kind === "include_meat" && err?.code === CHECK_VIOLATION) {
+        throw createHttpError(503, "Programar en carnes aún no está disponible. Intenta de nuevo más tarde.", "MARK_KIND_UNAVAILABLE");
+      }
       throw err;
     }
     // A concurrent change won the race (create returns the active row): say so instead of reporting the wrong mark.
@@ -218,6 +231,13 @@ export function createEmpleadosService({
     return row ? { cedula, incluidoEnCaja: true, inclusion: await toExclusionDto(row, nameResolver()) } : { cedula, incluidoEnCaja: false, inclusion: null };
   }
 
+  /** "Programar en carnes": counted in the meat team although the SIESA cargo is not a meat one. Replaces any other mark. */
+  async function setMeatInclusion(access, user, cedulaInput, { incluido, motivo }) {
+    const row = await setMark(access, user, cedulaInput, "include_meat", incluido, motivo);
+    const cedula = normalizeCedula(cedulaInput);
+    return row ? { cedula, incluidoEnCarnes: true, inclusionCarnes: await toExclusionDto(row, nameResolver()) } : { cedula, incluidoEnCarnes: false, inclusionCarnes: null };
+  }
+
   /**
    * The ACTIVE directory row of a cedula, or null (unknown and inactive are indistinguishable: the directory only
    * holds active rows). No access scoping: only for the public schedule lookup, which exposes a minimal projection.
@@ -238,5 +258,5 @@ export function createEmpleadosService({
     return rows.find((r) => r.cedula === cedula) ?? preRows.find((r) => r.cedula === cedula) ?? null;
   }
 
-  return { list, setExclusion, setInclusion, findActiveByCedula, findByCedula };
+  return { list, setExclusion, setInclusion, setMeatInclusion, findActiveByCedula, findByCedula };
 }

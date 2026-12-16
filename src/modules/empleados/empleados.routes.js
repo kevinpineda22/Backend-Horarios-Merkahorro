@@ -119,5 +119,15 @@ export function createEmpleadosRouter({ authenticate, accessRepo, service, loans
     ),
   );
 
+  // "Programar en carnes": same roles, body and sede rules as the caja inclusion above.
+  router.put(
+    "/:cedula/inclusion-carnes",
+    requireRole("admin", "planner"),
+    validate({ params: exclusionParamsSchema, body: inclusionBodySchema }),
+    asyncHandler(async (req, res) =>
+      res.json({ data: await service.setMeatInclusion(req.access, req.user, req.params.cedula, req.body) }),
+    ),
+  );
+
   return router;
 }

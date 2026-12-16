@@ -575,6 +575,7 @@ test("CASHIERS_WITHOUT_SHIFTS lists SIESA cashiers with no published shift, sayi
       { ...emp("444", "copacabana"), cargo: "AUXILIAR DE FRUVER", activo: true, incluidoEnCaja: true }, // Programar en caja
       { ...emp("555", "copacabana"), cargo: "AUXILIAR DE FRUVER", activo: true }, // not a cashier
       cashier("666"), // on vacation the whole period
+      cashier("777", { incluidoEnCarnes: true }), // Programar en carnes: works the meat counter, not a cashier
     ],
     licencias: [novRow("666", "Vacaciones", "2026-10-20", "2026-11-20")],
   });

@@ -28,10 +28,14 @@ export const isMeatCargo = (cargo) => MEAT_CARGOS.includes(normalizeCargo(cargo)
  * Would this directory row be a schedulable butcher? Active, not pre-contractual, not marked "Programar en caja" (a leader who
  * marks her says she works the register: she is a cashier of the pool above, one person never counts in both teams), and a meat
  * cargo. `extraCargos` (normalized) are the cargos that ALSO count in one sede (per-sede setting, migration 020, e.g. the oven
- * cargo at Copacabana). The frontend mirrors this rule (inMeatTeam in utils/employeeFilters.js).
+ * cargo at Copacabana). "Programar en carnes" (migration 024) always counts, whatever the cargo, pre-contractual or not: the
+ * leader says she works the meat counter. The frontend mirrors this rule (inMeatTeam in utils/employeeFilters.js).
  */
-const isSchedulableButcher = (extraCargos) => (row) =>
-  row?.activo === true && row.precontractual !== true && row.incluidoEnCaja !== true && (isMeatCargo(row.cargo) || extraCargos.has(normalizeCargo(row.cargo)));
+const isSchedulableButcher = (extraCargos) => (row) => {
+  if (row?.activo !== true) return false;
+  if (row.incluidoEnCarnes === true) return true;
+  return row.precontractual !== true && row.incluidoEnCaja !== true && (isMeatCargo(row.cargo) || extraCargos.has(normalizeCargo(row.cargo)));
+};
 
 /** True for the cashier cargos of the allowlist above. */
 export const isCashierCargo = (cargo) => CASHIER_CARGOS.includes(normalizeCargo(cargo));
@@ -48,6 +52,8 @@ const unavailable = () =>
  */
 function isSchedulableCashier(row) {
   if (row?.activo !== true) return false;
+  // "Programar en carnes": she works the meat counter, never the register (even with a cashier cargo in SIESA).
+  if (row.incluidoEnCarnes === true) return false;
   // "Programar en caja": another cargo in SIESA, but the leader says she works the register.
   if (row.incluidoEnCaja === true) return true;
   // "Solo surtidor": SIESA says cashier, the leader says she does not work the register (yet).

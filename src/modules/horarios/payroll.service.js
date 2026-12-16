@@ -295,7 +295,7 @@ export function createPayrollService({
       branchSource,
       inDirectory: directory.available ? Boolean(person) : null,
       hasShifts: shifts.some((s) => s.fecha >= from && s.fecha <= to),
-      cashier: Boolean(person) && person.activo !== false && (person.incluidoEnCaja === true || isCashierCargo(person.cargo)),
+      cashier: Boolean(person) && person.activo !== false && person.incluidoEnCarnes !== true && (person.incluidoEnCaja === true || isCashierCargo(person.cargo)),
       soloSurtidor: person?.excluidoDeCaja === true && person?.incluidoEnCaja !== true,
       fullyAbsent: diffDays(to, from) + 1 === new Set(blocks.filter((b) => b.start === 0 && b.end === 1440).map((b) => b.fecha)).size,
       weeks: weekData,
