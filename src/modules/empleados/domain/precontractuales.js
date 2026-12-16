@@ -18,6 +18,9 @@ const SEDES = new Map([
   ["parque", "girardota-parque"],
   ["copacabana san juan", "san-juan"],
   ["copacabana vegas", "las-vegas"],
+  ["carnes barbosa", "carnes-barbosa"],
+  ["lopez de mesa", "lopez-de-mesa"],
+  ["machado", "machado"],
 ]);
 
 const SEPARATOR = "[\\s\\-/]*";
