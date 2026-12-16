@@ -213,6 +213,29 @@ export function createSugeridoService({ suggestionsRepo, settingsRepo, salesRepo
       return sedes.map(({ registersOverride, ...sede }) => ({ ...sede, registers: toRegisters(derivedRegisters(sede.bodegas, counts), registersOverride) }));
     },
 
+    /**
+     * Sedes the daily job must also compute the meat counter (CARNES) for: the ones with a per-sede meat row (migration 020) or
+     * with at least one schedulable butcher. A sede whose pool cannot be read is KEPT (the run itself reports the failure
+     * instead of silently skipping the sede). Same access filter as listSedes.
+     */
+    async listMeatSedes(access) {
+      const sedes = (await suggestionsRepo.listSedes()).filter((s) => canAccessSede(access, s.sedeId));
+      if (sedes.length === 0) return [];
+      const rows = (await settingsRepo.getSettings()).carnes?.sedes ?? {};
+      const hasMeat = async ({ sedeId }) => {
+        const row = rows[sedeId];
+        if (row) return true;
+        try {
+          return (await staffPort.getMeatPool(sedeId, null, [])).length > 0;
+        } catch {
+          return true;
+        }
+      };
+      const flags = [];
+      for (const sede of sedes) flags.push(await hasMeat(sede)); // sequential: the directory behind the pool is cached, but never fan out
+      return sedes.filter((_, i) => flags[i]).map(({ sedeId }) => ({ sedeId }));
+    },
+
     /** Admin sets (1..50) or clears (null) the manual register count. Only runs computed afterwards use it. */
     async setRegistersOverride(sedeId, override) {
       await suggestionsRepo.getSede(sedeId); // unmapped / inactive -> 404 before any write

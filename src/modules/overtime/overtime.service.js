@@ -8,8 +8,9 @@ import { normalizeCedula } from "../../shared/cedula.js";
 import { UNIT_CAJAS, UNIT_CARNES } from "../sugerido/domain/units.js";
 import { assertReportRange, buildGroups, chunkWeeks, totalsOf } from "./domain/report.js";
 
-// Extra overtime requests (migrations 014 and 018). The cashier team and the meat counter team of a sede each have 10 h of
-// overtime a week (a request carries its team; approved hours only raise the budget of THAT team); when a leader needs more,
+// Extra overtime requests (migrations 014 and 018). The cashier team of a sede has 10 h of free overtime a week; the meat counter
+// team has none (0 h, see overtimeLimitsFor: every overtime hour needs an approved request, at most 2 h per person). A request
+// carries its team and approved hours only raise the budget of THAT team; when a leader needs more,
 // they ask for a number of hours with a reason. The approvers (Anny, Ramiro) get an e-mail, open Autorizaciones in the
 // app and approve or reject; ONE decision is enough. Approved hours raise that sede-week's overtime budget.
 

@@ -25,11 +25,13 @@ export const MEAT_CARGOS = Object.freeze(["auxiliar de carnicos"]);
 export const isMeatCargo = (cargo) => MEAT_CARGOS.includes(normalizeCargo(cargo));
 
 /**
- * Would this directory row be a schedulable butcher? Active, not pre-contractual, and a meat cargo. `extraCargos` (normalized)
- * are the cargos that ALSO count in one sede (per-sede setting, migration 020, e.g. the oven cargo at Copacabana).
+ * Would this directory row be a schedulable butcher? Active, not pre-contractual, not marked "Programar en caja" (a leader who
+ * marks her says she works the register: she is a cashier of the pool above, one person never counts in both teams), and a meat
+ * cargo. `extraCargos` (normalized) are the cargos that ALSO count in one sede (per-sede setting, migration 020, e.g. the oven
+ * cargo at Copacabana). The frontend mirrors this rule (inMeatTeam in utils/employeeFilters.js).
  */
 const isSchedulableButcher = (extraCargos) => (row) =>
-  row?.activo === true && row.precontractual !== true && (isMeatCargo(row.cargo) || extraCargos.has(normalizeCargo(row.cargo)));
+  row?.activo === true && row.precontractual !== true && row.incluidoEnCaja !== true && (isMeatCargo(row.cargo) || extraCargos.has(normalizeCargo(row.cargo)));
 
 /** True for the cashier cargos of the allowlist above. */
 export const isCashierCargo = (cargo) => CASHIER_CARGOS.includes(normalizeCargo(cargo));

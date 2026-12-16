@@ -51,6 +51,18 @@ test("getMeatPool returns the active butchers of the sede as normalized, unique 
   assert.deepEqual(await port.getMeatPool("s1"), [{ cedula: "12345" }, { cedula: "12345678" }]);
 });
 
+test("a butcher marked \"Programar en caja\" works the register: she counts in the cashier pool only, never in both", async () => {
+  const rows = [
+    row("100001", "AUXILIAR DE CARNICOS", "s1", { incluidoEnCaja: true }),
+    row("100002", "AUXILIAR DE CARNICOS"),
+    row("100003", "AUXILIAR DE HORNOS", "s1", { incluidoEnCaja: true }),
+    row("100004", "AUXILIAR DE HORNOS"),
+  ];
+  const { port } = setup({ rows });
+  assert.deepEqual(await port.getMeatPool("s1", null, ["AUXILIAR DE HORNOS"]), [{ cedula: "100002" }, { cedula: "100004" }]);
+  assert.deepEqual(await port.getCashierPool("s1"), [{ cedula: "100001" }, { cedula: "100003" }]);
+});
+
 test("the cashier pool is unaffected by butchers and the meat pool by cashiers", async () => {
   const rows = [row("111111", "CAJERA"), row("222222", "AUXILIAR DE CARNICOS")];
   const { port } = setup({ rows });

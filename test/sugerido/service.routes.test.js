@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { WEEK, makeDeps } from "./api.helpers.js";
+import { SETTINGS, WEEK, makeDeps } from "./api.helpers.js";
 
 process.env.NODE_ENV = "test";
 
@@ -26,8 +26,8 @@ async function withApp({ key = KEY, ...opts } = {}, fn) {
   const server = createApp({ routes: createRoutes({ modules: { "/sugerido": router } }) }).listen(0);
   await new Promise((r) => server.once("listening", r));
   const base = `http://127.0.0.1:${server.address().port}/api/sugerido/service`;
-  const call = async (method, path, headers = { "x-service-key": KEY }) => {
-    const res = await fetch(base + path, { method, headers });
+  const call = async (method, path, headers = { "x-service-key": KEY }, json = undefined) => {
+    const res = await fetch(base + path, { method, headers: json ? { ...headers, "content-type": "application/json" } : headers, ...(json ? { body: JSON.stringify(json) } : {}) });
     return { status: res.status, json: await res.json().catch(() => null) };
   };
   try {
@@ -41,7 +41,7 @@ const runPath = (sede = "s1", week = WEEK) => `/sedes/${sede}/weeks/${week}/runs
 
 test("service routes need the key: 401 wrong/missing, 503 when unconfigured, and no user auth is involved", () =>
   withApp({}, async ({ call, calls, repo }) => {
-    for (const [m, p] of [["GET", "/sedes"], ["POST", runPath()]]) {
+    for (const [m, p] of [["GET", "/sedes"], ["GET", "/meat-sedes"], ["POST", runPath()]]) {
       assert.equal((await call(m, p, {})).json.code, "INVALID_SERVICE_KEY");
       assert.equal((await call(m, p, { "x-service-key": "nope" })).status, 401);
       assert.equal((await call(m, p, { authorization: "Bearer t-admin" })).status, 401, "a user token is not a service key");
@@ -96,3 +96,29 @@ test("a week without sales history answers 200 not persisted, with dataAsOf null
     assert.equal(r.status, 200);
     assert.deepEqual(r.json.data, { sedeId: "s1", weekStart: WEEK, version: null, persisted: false, dataAsOf: null });
   }));
+
+test("POST /service run with { unit: CARNES } computes and saves the meat run (the summary names the unit)", () =>
+  withApp({}, async ({ call, repo, calls }) => {
+    const r = await call("POST", runPath(), undefined, { unit: "CARNES" });
+    assert.equal(r.status, 201);
+    assert.deepEqual(r.json.data, { sedeId: "s1", unit: "CARNES", weekStart: WEEK, version: 1, persisted: true, dataAsOf: "2026-11-20" });
+    assert.equal(repo.calls.saveRun[0].unit, "CARNES");
+    assert.equal(calls.meatStaff.length, 1);
+    assert.equal(calls.staff.length, 0);
+    // CAJAS is untouched: it still gets its own first version and its own summary shape.
+    assert.deepEqual((await call("POST", runPath())).json.data, { sedeId: "s1", weekStart: WEEK, version: 1, persisted: true, dataAsOf: "2026-11-20" });
+    assert.equal((await call("POST", runPath(), undefined, { unit: "NOPE" })).status, 400);
+  }));
+
+test("GET /service/meat-sedes lists the sedes with a per-sede meat row or butchers, keeps one whose pool fails, drops the rest", async () => {
+  const carnes = { sedes: { s2: { minStaff: 2 } } };
+  await withApp({ settings: { ...SETTINGS, carnes }, meatPool: [] }, async ({ call }) => {
+    assert.deepEqual((await call("GET", "/meat-sedes")).json.data, [{ sedeId: "s2" }], "no butchers, only s2 has a meat row");
+  });
+  await withApp({ meatPool: ["2002001"] }, async ({ call }) => {
+    assert.deepEqual((await call("GET", "/meat-sedes")).json.data.map((s) => s.sedeId), ["s1", "s2"]);
+  });
+  await withApp({ meatPool: new Error("directory down") }, async ({ call }) => {
+    assert.deepEqual((await call("GET", "/meat-sedes")).json.data.map((s) => s.sedeId), ["s1", "s2"], "an unreadable pool is not a reason to skip the sede");
+  });
+});

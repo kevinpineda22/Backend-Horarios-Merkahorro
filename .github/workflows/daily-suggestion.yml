@@ -1,6 +1,6 @@
 name: Daily suggestion runs
 
-# Recalculates the cashier suggestion (sugerido) for every active sede, for the current and the
+# Recalculates the suggestion (sugerido: cashiers, plus the meat counter where the sede has butchers) for every active sede, for the current and the
 # next week (Bogota calendar). Manual runs: Actions -> Daily suggestion runs -> Run workflow.
 on:
   schedule:
@@ -22,7 +22,7 @@ concurrency:
 jobs:
   recalculate:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

@@ -46,6 +46,8 @@ export const DEFAULT_CLOSING_MARGIN_MINUTES = 30;
  * minStaff / openingCrew / openingStart come from the sede row when there is one (the global value otherwise).
  * `sede` is absent without a row (the day is then sized exactly as before: no Sunday/holiday hours, no extra cargos);
  * with a row it carries { sedeId, weekdayClose, sunday, holiday, extraCargos }. `sunday` / `holiday` are { open, close } or null.
+ * NOTE extraCargos: a cargo listed there joins the meat team of that sede, so it must NOT also be scheduled as its own team
+ * (manual cargo panel): the same people would be double-booked. Keep the list empty unless that cargo is scheduled only here.
  */
 export function resolveMeatSettings(raw, sedeId) {
   const { sedes: _sedes, ...globals } = raw ?? {};
