@@ -29,8 +29,8 @@ function setup({ rows = [], loans = null, listError } = {}) {
 }
 
 test("the meat cargo is an exact allowlist, accent, case and spacing insensitive", () => {
-  assert.deepEqual([...MEAT_CARGOS], ["auxiliar de carnicos"]);
-  for (const cargo of ["AUXILIAR DE CÁRNICOS", "AUXILIAR DE CARNICOS", "Auxiliar de Cárnicos", "  auxiliar   de carnicos "]) assert.equal(isMeatCargo(cargo), true, cargo);
+  assert.deepEqual([...MEAT_CARGOS], ["auxiliar de carnicos", "auxiliar carnicos"]);
+  for (const cargo of ["AUXILIAR DE CÁRNICOS", "AUXILIAR DE CARNICOS", "Auxiliar de Cárnicos", "  auxiliar   de carnicos ", "AUXILIAR CARNICOS", "Auxiliar Cárnicos"]) assert.equal(isMeatCargo(cargo), true, cargo);
   for (const cargo of ["AUXILIAR DE CARNES", "JEFE DE CARNES", "AUXILIAR DE CÁRNICOS 2", "CARNICERO", "CAJERA", "", null, undefined]) assert.equal(isMeatCargo(cargo), false, String(cargo));
 });
 

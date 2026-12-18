@@ -157,7 +157,7 @@ test("report: overtime belongs to the team of the schedule that holds the shift;
   const all = await service.report(ANNY, { from: W1, to });
   const rows = all.groups.map((g) => [g.weekStart, g.sedeId, g.teamKey, g.scheduledExtras, g.baseHours]);
   assert.deepEqual(rows, [
-    [addDays(W1, 7), "copacabana", "CARGO:AUXILIAR DE CÁRNICOS", 2, 0],
+    [addDays(W1, 7), "copacabana", "CARGO:AUXILIAR DE CÁRNICOS", 2, 2], // the 2 h are the person's own allowance, so baseHours = 2
     [W1, "bello", null, 2, null],
     [W1, "copacabana", "CAJEROS", 6, 10],
   ]);
@@ -168,13 +168,28 @@ test("report: overtime belongs to the team of the schedule that holds the shift;
   assert.deepEqual(cashiers.groups.map((g) => g.scheduledExtras), [6]);
 });
 
+test("report: the meat base is each person's own allowance (up to 2 h), not a team pool; overtime above it is over-scheduled", async () => {
+  const shifts = [
+    ...weekOf("1003", "copacabana", W1, { team: MEAT, saturdayEnd: "13:00" }), // 45 h -> 3 h extra, 2 h allowance
+    ...weekOf("1005", "copacabana", W1, { team: MEAT }), // 48 h -> 6 h extra, 2 h allowance
+    ...weekOf("1006", "copacabana", W1, { team: MEAT, saturdayEnd: "11:00" }), // 43 h -> 1 h extra, 1 h allowance
+  ];
+  const { service } = setup({ shifts });
+  const report = await service.report(ANNY, { from: W1, to: addDays(W1, 6) });
+  const [meat] = report.groups;
+  assert.deepEqual([meat.scheduledExtras, meat.baseHours, meat.approvedHours, meat.overApprovedHours], [10, 5, 0, 5]);
+  const withApproval = setup({ shifts, requests: [req("copacabana", W1, 5, "APROBADA", MEAT)] });
+  const [covered] = (await withApproval.service.report(ANNY, { from: W1, to: addDays(W1, 6) })).groups;
+  assert.deepEqual([covered.baseHours, covered.approvedHours, covered.overApprovedHours], [5, 5, 0]);
+});
+
 // ---------------------------------------------------------------- requests, base and over-scheduling
 
 test("report: approved, pending and rejected hours add up per sede-week-team; over = scheduled - (base + approved)", async () => {
   const shifts = [
     ...weekOf("1001", "copacabana", W1), // 6 h
     ...weekOf("1002", "copacabana", W1, { sunday: "10:00" }), // 8 h -> 14 h scheduled by the cashiers
-    ...weekOf("1003", "copacabana", W1, { team: MEAT, saturdayEnd: "12:00" }), // 44 h -> 2 h scheduled by meat, base 0
+    ...weekOf("1003", "copacabana", W1, { team: MEAT, saturdayEnd: "12:00" }), // 44 h -> 2 h scheduled by meat, all inside the 2 h personal allowance
   ];
   const requests = [
     req("copacabana", W1, 2, "APROBADA"),
@@ -191,10 +206,10 @@ test("report: approved, pending and rejected hours add up per sede-week-team; ov
     [14, 10, 2, 3, 1, 2],
   );
   const meat = report.groups.find((g) => g.teamKey === "CARGO:AUXILIAR DE CÁRNICOS");
-  assert.deepEqual([meat.scheduledExtras, meat.baseHours, meat.approvedHours, meat.overApprovedHours], [2, 0, 2, 0]);
+  assert.deepEqual([meat.scheduledExtras, meat.baseHours, meat.approvedHours, meat.overApprovedHours], [2, 2, 2, 0]);
   const onlyRequest = report.groups.find((g) => g.sedeId === "bello");
   assert.deepEqual([onlyRequest.scheduledExtras, onlyRequest.approvedHours, onlyRequest.overApprovedHours, onlyRequest.people], [0, 5, 0, []]);
-  assert.deepEqual(report.totals, { scheduledExtras: 16, baseHours: 10, approvedHours: 9, requestedHours: 13, overApprovedHours: 2 });
+  assert.deepEqual(report.totals, { scheduledExtras: 16, baseHours: 12, approvedHours: 9, requestedHours: 13, overApprovedHours: 2 });
   // Newest week first, then sede name.
   assert.deepEqual(report.groups.map((g) => [g.weekStart, g.sedeNombre]), [[addDays(W1, 7), "Bello"], [W1, "Principal Copacabana"], [W1, "Principal Copacabana"]]);
   // People: most overtime first.

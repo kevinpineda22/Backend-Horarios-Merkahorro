@@ -232,3 +232,30 @@ test("editing a published week with a stale version skips the overtime check: sa
   assert.equal(names(calls, "listByWeek").length, 0);
   assert.equal(names(calls, "saveWeek")[0][1].expectedVersion, 1);
 });
+
+// ---------------------------------------------------------------- meat personal allowance (pure)
+
+test("overtimeLimitsFor: meat has a 2 h personal allowance and a 12 h hard cap; cashiers a 10 h team base; others nothing", async () => {
+  const { overtimeLimitsFor, MEAT_PERSON_BASE_HOURS, MEAT_PERSON_MAX_OVERTIME_HOURS } = await import("../../src/modules/horarios/domain/teamOvertime.js");
+  assert.deepEqual([MEAT_PERSON_BASE_HOURS, MEAT_PERSON_MAX_OVERTIME_HOURS], [2, 12]);
+  assert.deepEqual(overtimeLimitsFor("CARGO:AUXILIAR DE CÁRNICOS"), { teamBaseHours: 0, perPersonBaseHours: 2, perPersonMaxOvertimeHours: 12 });
+  assert.deepEqual(overtimeLimitsFor("CARGO:AUXILIAR DE CARNICOS"), overtimeLimitsFor("CARGO:AUXILIAR DE CÁRNICOS"));
+  assert.deepEqual(overtimeLimitsFor("CAJEROS"), { teamBaseHours: TEAM_OVERTIME_HOURS, perPersonMaxOvertimeHours: null });
+  assert.equal(overtimeLimitsFor("CARGO:SURTIDOR"), null);
+});
+
+test("overtimeBudgetUsage: the personal allowance is applied per person (included), the rest is charged to the budget", async () => {
+  const { overtimeBudgetUsage, includedPersonOvertime, overtimeLimitsFor } = await import("../../src/modules/horarios/domain/teamOvertime.js");
+  const MEAT = "CARGO:AUXILIAR DE CÁRNICOS";
+  // 3 h, 1 h and 0 h over 42 h: 4 h in total, 2 + 1 included, 1 h charged.
+  const rows = [...rowsWithOvertime("1", 3), ...rowsWithOvertime("2", 1), ...person("3", 7)];
+  assert.deepEqual(overtimeBudgetUsage(rows, MEAT), { total: 240, included: 180, charged: 60 });
+  // Cashiers have no personal allowance: everything is charged against the 10 h team base.
+  assert.deepEqual(overtimeBudgetUsage(rows, "CAJEROS"), { total: 240, included: 0, charged: 240 });
+  assert.deepEqual(overtimeBudgetUsage(rows, "CARGO:SURTIDOR"), { total: 240, included: 0, charged: 240 });
+  assert.deepEqual(overtimeBudgetUsage([], MEAT), { total: 0, included: 0, charged: 0 });
+  assert.equal(includedPersonOvertime(5, overtimeLimitsFor(MEAT)), 2);
+  assert.equal(includedPersonOvertime(1.5, overtimeLimitsFor(MEAT)), 1.5);
+  assert.equal(includedPersonOvertime(5, overtimeLimitsFor("CAJEROS")), 0);
+  assert.equal(includedPersonOvertime(5, null), 0);
+});
