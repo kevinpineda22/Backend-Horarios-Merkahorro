@@ -1,6 +1,6 @@
 import { createHttpError } from "../../../shared/http/HttpError.js";
 import { addDays, diffDays, isoDow, toEpochDay } from "../../sugerido/domain/dates.js";
-import { overtimeLimitsFor } from "../../horarios/domain/teamOvertime.js";
+import { includedPersonOvertime, overtimeLimitsFor } from "../../horarios/domain/teamOvertime.js";
 import { overtimeTeamKey } from "../../horarios/domain/teams.js";
 import { roundHours } from "../../horarios/domain/payrollRules.js";
 
@@ -50,7 +50,7 @@ const teamOf = (teamKey) => overtimeTeamKey(teamKey) ?? null;
  *   sedeIds   optional Set filter; team optional canonical team filter (CAJEROS or TEAM_MEAT)
  *   sedeNames Map sedeId -> nombre
  * A group is a sede-week-team with scheduled overtime OR any request. approvedHours/pendingHours/rejectedHours add the
- * requests by status. baseHours is the team's free overtime budget (null for a team without control) and
+ * requests by status. baseHours includes the personal allowances actually used (null for a team without control) and
  * overApprovedHours = max(0, scheduledExtras - (baseHours + approvedHours)): overtime scheduled beyond what was authorized.
  */
 export function buildGroups({ items, requests, sedeIds = null, team = null, sedeNames = new Map() }) {
@@ -84,7 +84,9 @@ export function buildGroups({ items, requests, sedeIds = null, team = null, sede
 
   return [...groups.values()]
     .map((g) => {
-      const baseHours = overtimeLimitsFor(g.teamKey)?.teamBaseHours ?? null;
+      const limits = overtimeLimitsFor(g.teamKey);
+      const baseHours = limits ? roundHours(limits.teamBaseHours + [...g.people.values()]
+        .reduce((sum, p) => sum + includedPersonOvertime(p.extras, limits), 0)) : null;
       const scheduledExtras = roundHours(g.scheduledExtras);
       const approvedHours = roundHours(g.approvedHours);
       return {

@@ -4,7 +4,7 @@ import { TEAM_CAJEROS, TEAM_MEAT, overtimeTeamKey } from "./teams.js";
 
 /**
  * Team overtime control (pure). Cashiers may publish up to TEAM_OVERTIME_HOURS of overtime per sede-week without
- * approval; the meat team has a 0 h base and a per-person cap (see below). Beyond the base, approved overtime requests
+ * approval; the meat team has a personal allowance, not a shared base. Beyond the base, approved overtime requests
  * are needed. Twin of frontend utils/overtime.js.
  *
  * Rows are camelCase: { cedula, tipo, startTime, endTime, breakMinutes }. Only THIS schedule's rows count
@@ -12,10 +12,10 @@ import { TEAM_CAJEROS, TEAM_MEAT, overtimeTeamKey } from "./teams.js";
  */
 
 export const TEAM_OVERTIME_HOURS = 10;
-// Meat counter (decision of the meat manager, Dec 2026): schedules are built WITHOUT overtime. Any overtime needs approved
-// requests (base budget 0 h) and nobody may exceed MEAT_PERSON_MAX_OVERTIME_HOURS above the 42 h ordinary week.
-export const MEAT_TEAM_BASE_HOURS = 0;
-export const MEAT_PERSON_MAX_OVERTIME_HOURS = 2;
+export const MEAT_PERSON_BASE_HOURS = 2;
+export const MEAT_PERSON_MAX_OVERTIME_HOURS = 12;
+
+export const includedPersonOvertime = (hours, limits) => Math.min(hours, limits?.perPersonBaseHours ?? 0);
 
 /**
  * Overtime limits of a team, for the checks and for the clients that mirror them:
@@ -25,7 +25,7 @@ export const MEAT_PERSON_MAX_OVERTIME_HOURS = 2;
  */
 export function overtimeLimitsFor(teamKey) {
   const team = overtimeTeamKey(teamKey);
-  if (team === TEAM_MEAT) return { teamBaseHours: MEAT_TEAM_BASE_HOURS, perPersonMaxOvertimeHours: MEAT_PERSON_MAX_OVERTIME_HOURS };
+  if (team === TEAM_MEAT) return { teamBaseHours: 0, perPersonBaseHours: MEAT_PERSON_BASE_HOURS, perPersonMaxOvertimeHours: MEAT_PERSON_MAX_OVERTIME_HOURS };
   if (team === TEAM_CAJEROS) return { teamBaseHours: TEAM_OVERTIME_HOURS, perPersonMaxOvertimeHours: null };
   return null;
 }
@@ -55,6 +55,18 @@ export function personOvertimeMinutes(rows) {
   const out = new Map();
   for (const [cedula, minutes] of workedByCedula(rows)) if (minutes > TEAM_WEEKLY_LIMIT_MINUTES) out.set(cedula, minutes - TEAM_WEEKLY_LIMIT_MINUTES);
   return out;
+}
+
+export function overtimeBudgetUsage(rows, teamKey) {
+  const limits = overtimeLimitsFor(teamKey);
+  const people = personOvertimeMinutes(rows);
+  let total = 0;
+  let included = 0;
+  for (const minutes of people.values()) {
+    total += minutes;
+    included += Math.min(minutes, (limits?.perPersonBaseHours ?? 0) * 60);
+  }
+  return { total, included, charged: total - included };
 }
 
 /** People whose overtime exceeds `maxHours`: [{ cedula, overtimeHours, workedHours }], sorted by cedula. */

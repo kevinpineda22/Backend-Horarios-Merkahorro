@@ -244,7 +244,7 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
     /**
      * The requests of ONE team in a sede-week (newest first; the cashiers by default) and the hours approved for that team.
      * Also the team's limits: teamBaseHours (overtime allowed without approved requests: cashiers 10, meat 0) and
-     * perPersonMaxOvertimeHours (hard cap per person: meat 2, cashiers null). Both null for a team without overtime control.
+     * perPersonMaxOvertimeHours (hard cap) and, for carnes, perPersonBaseHours (personal allowance before requesting).
      */
     async forWeek(access, sedeId, weekStart, teamKey = TEAM_CAJEROS) {
       if (!canAccessSede(access, sedeId)) throw createHttpError(403, "No tienes acceso a esta sede.", "FORBIDDEN_SEDE");
@@ -256,7 +256,7 @@ export function createOvertimeService({ repo, profilesRepo, mailer, accessRepo =
       );
       const approvedHours = rows.filter((r) => r.status === "APROBADA").reduce((sum, r) => sum + Number(r.hours), 0);
       const limits = overtimeLimitsFor(team);
-      return { items, approvedHours, teamBaseHours: limits?.teamBaseHours ?? null, perPersonMaxOvertimeHours: limits?.perPersonMaxOvertimeHours ?? null };
+      return { items, approvedHours, teamBaseHours: limits?.teamBaseHours ?? null, perPersonMaxOvertimeHours: limits?.perPersonMaxOvertimeHours ?? null, ...(limits?.perPersonBaseHours !== undefined ? { perPersonBaseHours: limits.perPersonBaseHours } : {}) };
     },
 
     async listForApprovers(user, { status } = {}) {

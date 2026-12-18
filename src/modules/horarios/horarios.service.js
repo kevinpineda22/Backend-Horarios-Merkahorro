@@ -7,7 +7,7 @@ import { publishBlockers, weekWarnings } from "./domain/weekRules.js";
 import { diffSnapshotRows } from "./domain/snapshotDiff.js";
 import { sanitizeSegmentsForShifts } from "./domain/segments.js";
 import { TEAM_CAJEROS, TEAM_MEAT, overtimeTeamKey } from "./domain/teams.js";
-import { overtimeLimitsFor, peopleOverOvertimeCap, personOvertimeMinutes, teamOvertimeMinutes } from "./domain/teamOvertime.js";
+import { overtimeBudgetUsage, overtimeLimitsFor, peopleOverOvertimeCap, personOvertimeMinutes, TEAM_WEEKLY_LIMIT_MINUTES } from "./domain/teamOvertime.js";
 
 const WRITER_ROLES = ["admin", "planner"];
 
@@ -38,6 +38,7 @@ const toRuleRow = (r) => ({
   endTime: hhmm(r.end_time),
   breakMinutes: r.break_minutes ?? 0,
   lunchStart: hhmm(r.lunch_start),
+  cargo: r.cargo,
 });
 
 const payloadRuleRow = (sedeId) => (s) => ({
@@ -49,6 +50,7 @@ const payloadRuleRow = (sedeId) => (s) => ({
   endTime: s.endTime,
   breakMinutes: s.breakMinutes,
   lunchStart: s.lunchStart,
+  cargo: s.cargo,
 });
 
 const workingCedulas = (ruleRows) => [...new Set(ruleRows.filter((r) => r.tipo === "TRABAJO").map((r) => r.cedula))];
@@ -137,7 +139,7 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
   }
 
   /**
-   * Per-person overtime cap of a team (the meat counter: 2 h above the 42 h week; the cashiers have none). `rows` are the
+   * Hard per-person overtime cap, distinct from the allowance that needs no request. `rows` are the
    * rule rows of the schedule. With `previousRows` (an edit of a published week) only people whose overtime grew are rejected,
    * so a week that is already over can still be corrected downwards.
    */
@@ -146,7 +148,22 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
     if (maxHours === null || maxHours === undefined) return;
     const before = previousRows ? personOvertimeMinutes(previousRows) : null;
     const after = personOvertimeMinutes(rows);
-    const over = peopleOverOvertimeCap(rows, maxHours).filter((p) => !before || (after.get(p.cedula) ?? 0) > (before.get(p.cedula) ?? 0));
+    const increased = (p) => !before || after.get(p.cedula) > (before.get(p.cedula) ?? 0);
+    const over = peopleOverOvertimeCap(rows, maxHours).filter(increased);
+    const isOven = (r) => r.sedeId === "copacabana" && r.tipo === "TRABAJO" && r.cargo === "HORNO";
+    const oven = new Set(rows.filter(isOven).map((r) => r.cedula));
+    if (oven.size) {
+      const ovenMaxHours = 44;
+      const ovenOvertimeCap = ovenMaxHours - TEAM_WEEKLY_LIMIT_MINUTES / 60;
+      const previousOven = new Set((previousRows ?? []).filter(isOven).map((r) => r.cedula));
+      const ovenOver = peopleOverOvertimeCap(rows.filter((r) => oven.has(r.cedula)), ovenOvertimeCap)
+        .filter((p) => !previousOven.has(p.cedula) || increased(p));
+      if (ovenOver.length > 0) {
+        const err = createHttpError(422, `Horno no puede superar ${ovenMaxHours} horas trabajadas por semana.`, "MEAT_PERSON_OVERTIME_CAP");
+        err.details = { ovenMaxHours, people: ovenOver };
+        throw err;
+      }
+    }
     if (over.length === 0) return;
     const err = createHttpError(
       422,
@@ -158,35 +175,35 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
   }
 
   /**
-   * Team overtime budget of the cashiers (10 h) and the meat counter (0 h): the base plus the approved requests of THAT team
-   * in the sede-week. Other teams have no budget. The requests are read only when `minutes` exceeds the base 10 h, and a read error propagates
-   * (fail closed). Exactly at budget is allowed.
+   * Compare the overtime not already covered by personal allowances with the team's base and approved requests.
+   * The requests are read only when needed; a read error propagates.
    */
-  async function assertWithinOvertimeBudget(sedeId, weekStart, minutes, teamKey = TEAM_CAJEROS) {
+  async function assertWithinOvertimeBudget(sedeId, weekStart, { total, included, charged }, teamKey) {
     const budgetTeam = overtimeTeamKey(teamKey);
     if (!budgetTeam) return;
     const baseMinutes = overtimeLimitsFor(budgetTeam).teamBaseHours * 60;
-    if (minutes <= baseMinutes) return;
+    if (charged <= baseMinutes) return;
     // Rows without a team (a repo that predates migration 018) are the cashiers' requests.
     const requests = (overtimeRepo ? await overtimeRepo.listByWeek(sedeId, weekStart) : []).filter(
       (r) => (overtimeTeamKey(r.teamKey ?? TEAM_CAJEROS) ?? r.teamKey) === budgetTeam,
     );
     const approvedHours = requests.filter((r) => r.status === "APROBADA").reduce((sum, r) => sum + Number(r.hours || 0), 0);
     const budgetMinutes = baseMinutes + Math.round(approvedHours * 60);
-    if (minutes <= budgetMinutes) return;
+    if (charged <= budgetMinutes) return;
     const err = createHttpError(
       422,
       budgetTeam === TEAM_MEAT
-        ? "El equipo de carnes no tiene horas extra aprobadas para esta semana. Las horas extra de carnes solo se permiten cuando son necesarias y están justificadas: solicítalas y espera la aprobación."
+        ? "En carnes, las primeras 2 horas extra semanales de cada persona están autorizadas. Solicita aprobación para las horas que excedan ese cupo."
         : "El equipo de cajeros supera las horas extra aprobadas para esta semana. Solicita las horas extra y espera la aprobación.",
       "OVERTIME_NOT_APPROVED",
     );
     err.details = {
-      overtimeHours: minutes / 60,
-      budgetHours: budgetMinutes / 60,
+      overtimeHours: total / 60,
+      budgetHours: (budgetMinutes + included) / 60,
       approvedHours,
-      missingHours: (minutes - budgetMinutes) / 60,
+      missingHours: (charged - budgetMinutes) / 60,
       pending: requests.some((r) => r.status === "PENDIENTE"),
+      ...(budgetTeam === TEAM_MEAT ? { perPersonBaseHours: overtimeLimitsFor(budgetTeam).perPersonBaseHours } : {}),
     };
     throw err;
   }
@@ -384,9 +401,9 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
       if (current?.state === "PUBLICADO" && overtimeTeamKey(teamKey) && current.version === expectedVersion) {
         const storedRows = (await repo.listShifts(current.id)).map(toRuleRow);
         const after = [...storedRows.filter((r) => !cedulas.includes(r.cedula)), ...normalized.map(payloadRuleRow(sedeId))];
-        const afterMinutes = teamOvertimeMinutes(after);
+        const usage = overtimeBudgetUsage(after, teamKey);
         assertPersonOvertimeCap(after, teamKey, storedRows);
-        if (afterMinutes > teamOvertimeMinutes(storedRows)) await assertWithinOvertimeBudget(sedeId, weekStart, afterMinutes, teamKey);
+        if (usage.charged > overtimeBudgetUsage(storedRows, teamKey).charged) await assertWithinOvertimeBudget(sedeId, weekStart, usage, teamKey);
       }
 
       // Only an already published week keeps a frozen split; the saved shifts are the truth the segments must fit.
@@ -447,7 +464,7 @@ export function createHorariosService({ repo, profilesRepo, snapshotsRepo = null
       }
 
       if (overtimeTeamKey(teamKey)) assertPersonOvertimeCap(stored, teamKey);
-      if (overtimeTeamKey(teamKey)) await assertWithinOvertimeBudget(sedeId, weekStart, teamOvertimeMinutes(stored), teamKey);
+      if (overtimeTeamKey(teamKey)) await assertWithinOvertimeBudget(sedeId, weekStart, overtimeBudgetUsage(stored, teamKey), teamKey);
 
       // Atomic with the state change (migration 014). Absent segments = the old publish, which also works without 014.
       const frozen = freezableSegments(storedRows.map(toShiftDto), segments, { sedeId, weekStart });

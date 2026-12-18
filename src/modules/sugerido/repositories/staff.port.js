@@ -17,9 +17,8 @@ const normalizeCargo = (value) => fold(value).replace(/\s*-\s*/g, " - ");
 
 const STOCKER_CARGO = "cajero - surtidor";
 
-// Meat counter cargo: «AUXILIAR DE CÁRNICOS» (Llano also has the unaccented spelling). normalizeCargo folds accents, so one
-// entry covers both. Exact allowlist like the cashiers: a new meat cargo must be added here deliberately.
-export const MEAT_CARGOS = Object.freeze(["auxiliar de carnicos"]);
+// Exact directory variants, mirrored by the frontend's meatTeam.js.
+export const MEAT_CARGOS = Object.freeze(["auxiliar de carnicos", "auxiliar carnicos"]);
 
 /** True for the butcher cargos of the allowlist above. */
 export const isMeatCargo = (cargo) => MEAT_CARGOS.includes(normalizeCargo(cargo));
@@ -130,3 +129,4 @@ export function createStaffPort(empleadosService, sedeRepo, loansRepo = null) {
     },
   };
 }
+ 

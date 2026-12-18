@@ -10,7 +10,7 @@ import { isWeekInRange } from "./domain/weekRange.js";
 import { createAccuracyService } from "./accuracy.service.js";
 import { computeMeatHeadcount } from "./domain/meatHeadcount.js";
 import { DEFAULT_UNIT, UNITS, isCarnes, resolveMeatSettings } from "./domain/units.js";
-import { MEAT_PERSON_MAX_OVERTIME_HOURS } from "../horarios/domain/teamOvertime.js";
+import { MEAT_PERSON_BASE_HOURS } from "../horarios/domain/teamOvertime.js";
 import { capSlots, countOverRegisters, derivedRegisters, effectiveRegisters, reconcileSlots, registersWarning } from "./domain/registers.js";
 
 const METHOD = "forecast-blend-v1";
@@ -39,12 +39,12 @@ const snapshotOf = (settings) => {
 
 // The meat run also freezes the meat parameters it used, already resolved for THE SEDE of the run (per-sede staffing, Sunday and
 // holiday hours, extra cargos; the global values when the sede has no row). The cashier snapshot is unchanged.
-// Meat schedules are built without planned overtime: the capacity picture allows at most the per-person weekly cap.
+// The capacity forecast counts only the personal allowance, not requests for additional hours.
 const snapshotFor = (settings, unit, sedeId) =>
   isCarnes(unit)
     ? {
         ...snapshotOf(settings),
-        overtimeWeeklyHours: Math.min(settings.overtimeWeeklyHours, MEAT_PERSON_MAX_OVERTIME_HOURS),
+        overtimeWeeklyHours: Math.min(settings.overtimeWeeklyHours, MEAT_PERSON_BASE_HOURS),
         carnes: resolveMeatSettings(settings.carnes, sedeId),
       }
     : snapshotOf(settings);

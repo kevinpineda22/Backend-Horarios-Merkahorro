@@ -57,6 +57,7 @@ export function buildHolidaySet(from, to, getHolidayFn = getHoliday) {
 // Latest TRABAJO shift of the period: fecha desc, start desc, sede asc (W5).
 const compareLast = (a, b) =>
   byText(b.fecha, a.fecha) || byText(String(b.start_time), String(a.start_time)) || byText(a.sede_id, b.sede_id);
+const ovenRole = (shift) => shift?.sede_id === "copacabana" && shift.cargo === "HORNO" ? "Horno" : null;
 
 const hasConcepts = (totals) => CONCEPTS.some((k) => totals[k] > 0);
 
@@ -289,7 +290,7 @@ export function createPayrollService({
     const row = {
       cedula,
       nombre: person?.nombre || null,
-      cargo: person?.cargo || last?.cargo || shifts.find((s) => s.cargo)?.cargo || null,
+      cargo: ovenRole(last) || person?.cargo || last?.cargo || shifts.find((s) => s.cargo)?.cargo || null,
       sedeId: storeSede ?? last?.sede_id ?? null,
       siesaCode,
       branchSource,
@@ -554,6 +555,7 @@ export function createPayrollService({
         startTime: hhmm(r.start_time),
         endTime: hhmm(r.end_time),
         breakMinutes: r.break_minutes ?? 0,
+        ...(ovenRole(r) ? { cargo: ovenRole(r) } : {}),
         crossesMidnight: Boolean(r.tipo === "TRABAJO" && r.start_time && r.end_time && hhmm(r.end_time) <= hhmm(r.start_time)),
         status: r.schedule_state ?? "PUBLICADO", // the report only reads published schedules
         minutes: perShift[i],
