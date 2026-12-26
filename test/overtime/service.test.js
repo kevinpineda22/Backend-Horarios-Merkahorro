@@ -63,7 +63,7 @@ test("parseApprovers: comma list, trimmed, lowercase, deduplicated; default when
 
 const LIMITS = {
   CAJEROS: { teamBaseHours: 10, perPersonMaxOvertimeHours: null },
-  "CARGO:AUXILIAR DE CÁRNICOS": { teamBaseHours: 0, perPersonMaxOvertimeHours: 2 },
+  "CARGO:AUXILIAR DE CÁRNICOS": { teamBaseHours: 0, perPersonBaseHours: 2, perPersonMaxOvertimeHours: 12 },
 };
 
 test("me: whether the caller approves (by e-mail, any case)", async () => {

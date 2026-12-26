@@ -148,19 +148,24 @@ test("repo: team_key is read, defaults to CAJEROS, and is written and filtered b
 const SCHED = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const ADMIN = "11111111-1111-4111-8111-111111111111";
 const DAYS = ["06", "07", "08", "09", "10", "11"].map((d) => `2031-01-${d}`);
-const rowsWithOvertime = (cedula, overtimeHours) => [
-  ...DAYS.map((fecha, i) => ({ cedula, fecha, tipo: "TRABAJO", startTime: "06:00", endTime: i === 0 ? `${String(13 + overtimeHours).padStart(2, "0")}:00` : "13:00", breakMinutes: 0, lunchStart: null })),
+// 6 days of 7 h (42 h) plus `overtimeHours` on top, at most 5 extra hours a day.
+const rowsWithOvertime = (cedula, overtimeHours, cargo = null) => [
+  ...DAYS.map((fecha, i) => {
+    const extra = Math.max(0, Math.min(5, overtimeHours - i * 5));
+    return { cedula, fecha, tipo: "TRABAJO", startTime: "06:00", endTime: `${String(13 + extra).padStart(2, "0")}:00`, breakMinutes: 0, lunchStart: null, cargo };
+  }),
   { cedula, fecha: "2031-01-12", tipo: "DESCANSO", startTime: null, endTime: null, lunchStart: null },
 ];
 const dbRow = (r) => ({
   id: `row-${r.cedula}-${r.fecha}`, schedule_id: SCHED, sede_id: "copacabana", siesa_code: "001", cedula: r.cedula, fecha: r.fecha, tipo: r.tipo,
-  start_time: r.startTime ? `${r.startTime}:00` : null, end_time: r.endTime ? `${r.endTime}:00` : null, break_minutes: 0, lunch_start: null, cargo: null, observacion: null,
+  start_time: r.startTime ? `${r.startTime}:00` : null, end_time: r.endTime ? `${r.endTime}:00` : null, break_minutes: 0, lunch_start: null, cargo: r.cargo ?? null, observacion: null,
 });
 
 // overtime: { cedula: hours above 42 } of the stored schedule (default: 8 h + 4 h = 12 h).
-function horarios({ teamKey, state = "BORRADOR", requests = [], overtime = { "11111111": 8, "22222222": 4 } }) {
+// cargos: { cedula: cargo of its shifts } (e.g. "HORNO").
+function horarios({ teamKey, state = "BORRADOR", requests = [], overtime = { "11111111": 8, "22222222": 4 }, cargos = {} }) {
   const calls = [];
-  const rows = Object.entries(overtime).flatMap(([cedula, hours]) => rowsWithOvertime(cedula, hours)).map(dbRow);
+  const rows = Object.entries(overtime).flatMap(([cedula, hours]) => rowsWithOvertime(cedula, hours, cargos[cedula] ?? null)).map(dbRow);
   const schedule = { id: SCHED, sede_id: "copacabana", week_start: "2031-01-06", team_key: teamKey, state, version: 1, created_by: ADMIN, created_at: "t0", updated_by: ADMIN, updated_at: "t1" };
   const repo = {
     async findSede(id) { return { sede_id: id }; },
@@ -178,27 +183,45 @@ const planAccess = { role: "planner", sedeIds: ["copacabana"] };
 const notApproved = (e) => e.statusCode === 422 && e.code === "OVERTIME_NOT_APPROVED";
 const apr = (hours, teamKey) => ({ hours, status: "APROBADA", ...(teamKey ? { teamKey } : {}) });
 
-const MEAT_6H = { "11111111": 2, "22222222": 2, "33333333": 2 }; // 6 h of overtime, nobody above the 2 h cap
+// Overtime above the 2 h personal allowance: 4 + 3 + 2 = 9 h worked over 42 h, 3 h of them need approval (2 + 1 + 0).
+const MEAT_9H = { "11111111": 4, "22222222": 3, "33333333": 2 };
 
-test("publish: the meat team has NO base overtime: only ITS OWN approved hours count, not the cashiers'", async () => {
-  const blocked = horarios({ teamKey: MEAT, overtime: MEAT_6H, requests: [apr(2, "CAJEROS"), apr(5)] }); // cashier hours never count for meat
+test("publish: meat overtime inside each person's 2 h allowance needs no request, even for the whole team", async () => {
+  const free = horarios({ teamKey: MEAT, overtime: { "11111111": 2, "22222222": 2, "33333333": 2 }, requests: [] }); // 6 h in total, no request
+  await free.service.publish(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1 }, MEAT);
+  assert.deepEqual(free.calls, ["publishWeek"]);
+  // The allowance is personal: 1 h + 0 h does not pool into a 2 h budget for someone else.
+  const pooled = horarios({ teamKey: MEAT, overtime: { "11111111": 3, "22222222": 1 }, requests: [] });
+  await assert.rejects(pooled.service.publish(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1 }, MEAT), (e) => {
+    assert.ok(notApproved(e));
+    assert.equal(e.details.overtimeHours, 4);
+    assert.equal(e.details.missingHours, 1); // 3 h - 2 h allowance
+    assert.equal(e.details.perPersonBaseHours, 2);
+    return true;
+  });
+});
+
+test("publish: beyond the allowance, only ITS OWN approved hours count for meat, not the cashiers'", async () => {
+  const blocked = horarios({ teamKey: MEAT, overtime: MEAT_9H, requests: [apr(2, "CAJEROS"), apr(5)] }); // cashier hours never count for meat
   await assert.rejects(blocked.service.publish(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1 }, MEAT), (e) => {
     assert.ok(notApproved(e));
-    assert.match(e.message, /equipo de carnes/);
+    assert.match(e.message, /2 horas extra semanales de cada persona/);
     assert.equal(e.details.approvedHours, 0);
+    assert.equal(e.details.overtimeHours, 9);
+    assert.equal(e.details.missingHours, 3);
     return true;
   });
   assert.deepEqual(blocked.calls, []);
 
-  const short = horarios({ teamKey: MEAT, overtime: MEAT_6H, requests: [apr(5, MEAT)] }); // 5 h approved for 6 h worked
+  const short = horarios({ teamKey: MEAT, overtime: MEAT_9H, requests: [apr(2, MEAT)] }); // 2 h approved for 3 h charged
   await assert.rejects(short.service.publish(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1 }, MEAT), (e) => {
     assert.ok(notApproved(e));
-    assert.equal(e.details.budgetHours, 5);
+    assert.equal(e.details.budgetHours, 8); // 2 approved + 6 h of personal allowances
     assert.equal(e.details.missingHours, 1);
     return true;
   });
 
-  const ok = horarios({ teamKey: MEAT, overtime: MEAT_6H, requests: [apr(1, "CAJEROS"), apr(6, MEAT)] }); // exactly the approved 6 h
+  const ok = horarios({ teamKey: MEAT, overtime: MEAT_9H, requests: [apr(1, "CAJEROS"), apr(3, MEAT)] }); // exactly the 3 h above the allowances
   await ok.service.publish(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1 }, MEAT);
   assert.deepEqual(ok.calls, ["publishWeek"]);
 });
@@ -214,24 +237,28 @@ test("publish: the cashier budget ignores the meat team's approvals; a pending m
 });
 
 test("publish: both spellings of the meat team are the same team; other manual teams stay without a budget", async () => {
-  const legacy = horarios({ teamKey: MEAT_NO_ACCENT, overtime: MEAT_6H, requests: [] });
+  const legacy = horarios({ teamKey: MEAT_NO_ACCENT, overtime: MEAT_9H, requests: [] });
   await assert.rejects(legacy.service.publish(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1 }, MEAT_NO_ACCENT), notApproved);
   const other = horarios({ teamKey: "CARGO:CARNICERO" });
   await other.service.publish(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1 }, "CARGO:CARNICERO");
   assert.deepEqual(other.calls, ["publishWeek"]);
 });
 
-test("save of a published meat week: raising the overtime above its approved budget is blocked, within it it is allowed", async () => {
-  const shifts = (rows) => rows.map((r) => ({ ...r, cargo: null, observacion: null }));
-  const stored = { "11111111": 1, "22222222": 1, "33333333": 1 }; // 3 h approved and worked
-  const raise = shifts(rowsWithOvertime("22222222", 2)); // stored 1 h -> 2 h: total 4 h
+test("save of a published meat week: raising the overtime above allowance + approved hours is blocked, within it it is allowed", async () => {
+  const shifts = (rows) => rows.map((r) => ({ ...r, observacion: null }));
+  const stored = { "11111111": 3, "22222222": 3 }; // 6 h worked, 4 h inside the allowances, 2 h approved
+  const raise = shifts(rowsWithOvertime("22222222", 4)); // stored 3 h -> 4 h: 3 h need approval
   const body = { expectedVersion: 1, cedulas: ["22222222"], shifts: raise };
-  const blocked = horarios({ teamKey: MEAT, state: "PUBLICADO", overtime: stored, requests: [apr(3, MEAT)] });
+  const blocked = horarios({ teamKey: MEAT, state: "PUBLICADO", overtime: stored, requests: [apr(2, MEAT)] });
   await assert.rejects(blocked.service.save(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", body, MEAT), notApproved);
   assert.deepEqual(blocked.calls, []);
-  const ok = horarios({ teamKey: MEAT, state: "PUBLICADO", overtime: stored, requests: [apr(4, MEAT)] });
+  const ok = horarios({ teamKey: MEAT, state: "PUBLICADO", overtime: stored, requests: [apr(3, MEAT)] });
   await ok.service.save(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", body, MEAT);
   assert.deepEqual(ok.calls, ["saveWeek"]);
+  // Raising a person from 1 h to 2 h stays inside the personal allowance: no request needed.
+  const free = horarios({ teamKey: MEAT, state: "PUBLICADO", overtime: { "11111111": 1 }, requests: [] });
+  await free.service.save(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1, cedulas: ["11111111"], shifts: shifts(rowsWithOvertime("11111111", 2)) }, MEAT);
+  assert.deepEqual(free.calls, ["saveWeek"]);
 });
 
 // ---------------------------------------------------------------- migration 018 (static)
@@ -262,58 +289,77 @@ test("rollback 018 keeps a backup, never overwrites one, and restores the per-se
 
 const capped = (e) => e.statusCode === 422 && e.code === "MEAT_PERSON_OVERTIME_CAP";
 
-test("publish: nobody in the meat team may exceed 2 h of overtime, even with every hour approved", async () => {
-  const { service, calls } = horarios({ teamKey: MEAT, overtime: { "11111111": 3, "22222222": 1 }, requests: [apr(20, MEAT)] });
+test("publish: nobody in the meat team may exceed 12 h of overtime, even with every hour approved", async () => {
+  const { service, calls } = horarios({ teamKey: MEAT, overtime: { "11111111": 13, "22222222": 3 }, requests: [apr(40, MEAT)] });
   await assert.rejects(service.publish(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1 }, MEAT), (e) => {
     assert.ok(capped(e));
-    assert.match(e.message, /2 horas extra/);
-    assert.deepEqual(e.details, { maxOvertimeHours: 2, people: [{ cedula: "11111111", overtimeHours: 3, workedHours: 45 }] });
+    assert.match(e.message, /12 horas extra/);
+    assert.deepEqual(e.details, { maxOvertimeHours: 12, people: [{ cedula: "11111111", overtimeHours: 13, workedHours: 55 }] });
     return true;
   });
   assert.deepEqual(calls, []);
-  // Exactly 2 h per person is fine (with the hours approved).
-  const ok = horarios({ teamKey: MEAT, overtime: { "11111111": 2, "22222222": 2 }, requests: [apr(4, MEAT)] });
+  // Exactly 12 h for one person is fine (with the hours above the allowance approved).
+  const ok = horarios({ teamKey: MEAT, overtime: { "11111111": 12, "22222222": 2 }, requests: [apr(10, MEAT)] });
   await ok.service.publish(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1 }, MEAT);
   assert.deepEqual(ok.calls, ["publishWeek"]);
 });
 
-test("publish: meat schedules without overtime need no approval; cashiers keep their 10 h base and have no per-person cap", async () => {
-  const none = horarios({ teamKey: MEAT, overtime: { "11111111": 0 }, requests: [] });
-  await none.service.publish(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1 }, MEAT);
-  assert.deepEqual(none.calls, ["publishWeek"]);
-  // 8 h + 2 h = 10 h for the cashiers: inside the base, one person far above 2 h is not capped.
-  const cashiers = horarios({ teamKey: "CAJEROS", overtime: { "11111111": 8, "22222222": 2 }, requests: [] });
-  await cashiers.service.publish(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1 });
-  assert.deepEqual(cashiers.calls, ["publishWeek"]);
-  const over = horarios({ teamKey: "CAJEROS", overtime: { "11111111": 8, "22222222": 3 }, requests: [] }); // 11 h > 10 h
-  await assert.rejects(over.service.publish(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1 }), notApproved);
+test("publish: copacabana's oven (cargo HORNO) is capped at 44 h worked per week; other cargos and sedes are not", async () => {
+  const publish = (h) => h.service.publish(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", { expectedVersion: 1 }, MEAT);
+  const oven = horarios({ teamKey: MEAT, overtime: { "11111111": 3 }, cargos: { "11111111": "HORNO" }, requests: [apr(5, MEAT)] }); // 45 h
+  await assert.rejects(publish(oven), (e) => {
+    assert.ok(capped(e));
+    assert.match(e.message, /Horno no puede superar 44 horas/);
+    assert.deepEqual(e.details, { ovenMaxHours: 44, people: [{ cedula: "11111111", overtimeHours: 3, workedHours: 45 }] });
+    return true;
+  });
+  assert.deepEqual(oven.calls, []);
+  const exact = horarios({ teamKey: MEAT, overtime: { "11111111": 2 }, cargos: { "11111111": "HORNO" }, requests: [] }); // 44 h: inside the allowance
+  await publish(exact);
+  assert.deepEqual(exact.calls, ["publishWeek"]);
+  // The same 45 h in a regular meat shift (no HORNO) only needs the approval of the hour above the allowance.
+  const regular = horarios({ teamKey: MEAT, overtime: { "11111111": 3 }, requests: [apr(1, MEAT)] });
+  await publish(regular);
+  assert.deepEqual(regular.calls, ["publishWeek"]);
 });
 
-test("save of a published meat week: raising a person above 2 h is blocked, correcting an over-cap week downwards is allowed", async () => {
-  const shifts = (rows) => rows.map((r) => ({ ...r, cargo: null, observacion: null }));
-  const raise = { expectedVersion: 1, cedulas: ["11111111"], shifts: shifts(rowsWithOvertime("11111111", 3)) };
-  const blocked = horarios({ teamKey: MEAT, state: "PUBLICADO", overtime: { "11111111": 2 }, requests: [apr(10, MEAT)] });
+test("save of a published meat week: raising a person above 12 h is blocked, correcting an over-cap week downwards is allowed", async () => {
+  const shifts = (rows) => rows.map((r) => ({ ...r, observacion: null }));
+  const raise = { expectedVersion: 1, cedulas: ["11111111"], shifts: shifts(rowsWithOvertime("11111111", 13)) };
+  const blocked = horarios({ teamKey: MEAT, state: "PUBLICADO", overtime: { "11111111": 12 }, requests: [apr(20, MEAT)] });
   await assert.rejects(blocked.service.save(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", raise, MEAT), capped);
   assert.deepEqual(blocked.calls, []);
-  const down = { expectedVersion: 1, cedulas: ["11111111"], shifts: shifts(rowsWithOvertime("11111111", 3)) };
-  const fixing = horarios({ teamKey: MEAT, state: "PUBLICADO", overtime: { "11111111": 5 }, requests: [apr(10, MEAT)] });
+  const down = { expectedVersion: 1, cedulas: ["11111111"], shifts: shifts(rowsWithOvertime("11111111", 13)) };
+  const fixing = horarios({ teamKey: MEAT, state: "PUBLICADO", overtime: { "11111111": 15 }, requests: [apr(20, MEAT)] });
   await fixing.service.save(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", down, MEAT);
   assert.deepEqual(fixing.calls, ["saveWeek"]);
+});
+
+test("save of a published meat week: marking a shift as HORNO that takes the person above 44 h is blocked", async () => {
+  const body = (cargo) => ({ expectedVersion: 1, cedulas: ["11111111"], shifts: rowsWithOvertime("11111111", 3, cargo).map((r) => ({ ...r, observacion: null })) });
+  const blocked = horarios({ teamKey: MEAT, state: "PUBLICADO", overtime: { "11111111": 3 }, requests: [apr(5, MEAT)] }); // already 45 h, not oven
+  await assert.rejects(blocked.service.save(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", body("HORNO"), MEAT), capped);
+  assert.deepEqual(blocked.calls, []);
+  const plain = horarios({ teamKey: MEAT, state: "PUBLICADO", overtime: { "11111111": 3 }, requests: [apr(5, MEAT)] });
+  await plain.service.save(planAccess, { id: ADMIN }, "copacabana", "2031-01-06", body(null), MEAT);
+  assert.deepEqual(plain.calls, ["saveWeek"]);
 });
 
 test("forWeek and me expose the overtime limits of each team", async () => {
   const { service } = setup();
   const meat = await service.forWeek(planner, "copacabana", WEEK, MEAT_NO_ACCENT);
   assert.equal(meat.teamBaseHours, 0);
-  assert.equal(meat.perPersonMaxOvertimeHours, 2);
+  assert.equal(meat.perPersonBaseHours, 2);
+  assert.equal(meat.perPersonMaxOvertimeHours, 12);
   const cashiers = await service.forWeek(planner, "copacabana", WEEK);
   assert.equal(cashiers.teamBaseHours, 10);
   assert.equal(cashiers.perPersonMaxOvertimeHours, null);
+  assert.equal("perPersonBaseHours" in cashiers, false);
   assert.equal(cashiers.approvedHours, 0);
   const other = await service.forWeek(planner, "copacabana", WEEK, "CARGO:CARNICERO");
   assert.deepEqual([other.teamBaseHours, other.perPersonMaxOvertimeHours], [null, null]);
   assert.deepEqual((await service.me(PLANNER)).limits, {
     CAJEROS: { teamBaseHours: 10, perPersonMaxOvertimeHours: null },
-    [MEAT]: { teamBaseHours: 0, perPersonMaxOvertimeHours: 2 },
+    [MEAT]: { teamBaseHours: 0, perPersonBaseHours: 2, perPersonMaxOvertimeHours: 12 },
   });
 });
