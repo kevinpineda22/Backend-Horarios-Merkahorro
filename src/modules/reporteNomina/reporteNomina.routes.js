@@ -10,19 +10,63 @@ import { SIESA_CONCEPTS } from "../horarios/domain/payrollRules.js";
 const concepts = SIESA_CONCEPTS.map(({ code, name }) => ({ code, name }));
 const pageSize = 25;
 const searchBody = z.object({ q: z.string().trim().min(2).max(100) });
-const historyQuery = z.object({ offset: z.coerce.number().int().min(0).max(2147483600).default(0) });
-const reportBody = z.object({
-  cedula: z.string().regex(/^\d+$/).refine(isValidCedula, "Cédula inválida"),
+const historyQuery = z.object({
+  offset: z.coerce.number().int().min(0).max(2147483600).default(0),
+  reportadoPor: z.string().uuid().optional(),
+});
+const idParams = z.object({ id: z.string().uuid() });
+const reportFields = {
   cargo: z.string().trim().min(1, "Indica el cargo a reportar").max(200),
   conceptCode: z.number().refine((code) => concepts.some((concept) => concept.code === code), "Concepto inválido"),
   hours: z.number().finite().positive().max(99999999.99).multipleOf(0.01, "Usa hasta dos decimales"),
   reportDate: z.string().date("Indica una fecha válida").refine((date) => !date.startsWith("0000"), "Fecha inválida"),
   notes: z.string().trim().max(1000).optional(),
+};
+export const reportBody = z.object({
+  cedula: z.string().regex(/^\d+$/).refine(isValidCedula, "Cédula inválida"),
+  ...reportFields,
+}).strict();
+export const editBody = z.object(reportFields).strict();
+export const cierreBody = z.object({
+  closesAt: z.string().datetime({ offset: true, message: "Indica una fecha y hora válidas" }).nullable(),
 }).strict();
 
-export function createReporteNominaRouter({ authenticate, accessRepo, empleadosService, repo }) {
+const reportChanges = ({ cargo, conceptCode, hours, reportDate, notes }) => ({
+  reported_role: cargo,
+  concept_code: conceptCode,
+  hours,
+  report_date: reportDate,
+  notes: notes || null,
+});
+
+const closedError = (closesAt) => {
+  const error = createHttpError(
+    409,
+    "El reporte de nómina está cerrado. Pide a quien administra el historial que amplíe el plazo.",
+    "REPORTE_CERRADO",
+  );
+  error.details = [{ path: "closesAt", message: closesAt }];
+  return error;
+};
+
+export function createReporteNominaRouter({ authenticate, accessRepo, empleadosService, repo, now = () => new Date() }) {
   const router = Router();
   router.use(authenticate, loadAccess(accessRepo), requireRole("admin", "planner"));
+
+  async function readCierre() {
+    const settings = await repo.getSettings();
+    const closesAt = settings?.closes_at ?? null;
+    return {
+      closesAt,
+      closed: closesAt !== null && now().getTime() >= new Date(closesAt).getTime(),
+      updatedAt: settings?.updated_at ?? null,
+    };
+  }
+
+  async function assertOpen() {
+    const cierre = await readCierre();
+    if (cierre.closed) throw closedError(cierre.closesAt);
+  }
 
   // Keep names and cédulas out of URL access logs.
   router.post("/empleados", validate({ body: searchBody }), asyncHandler(async (req, res) => {
@@ -36,10 +80,32 @@ export function createReporteNominaRouter({ authenticate, accessRepo, empleadosS
     res.json({ data, hasMore: matches.length > data.length, precontractualesDisponibles: result.precontractualesDisponibles });
   }));
 
+  router.get("/cierre", asyncHandler(async (_req, res) => {
+    res.json({ data: await readCierre() });
+  }));
+
+  router.put("/cierre", requireRole("admin"), validate({ body: cierreBody }), asyncHandler(async (req, res) => {
+    await repo.saveSettings({ closesAt: req.body.closesAt, updatedBy: req.user.id });
+    res.json({ data: await readCierre() });
+  }));
+
+  router.get("/reportadores", requireRole("admin"), asyncHandler(async (_req, res) => {
+    const rows = await repo.listReporters();
+    res.json({
+      data: rows.map((row) => ({
+        userId: row.created_by,
+        email: row.reporter_email,
+        totalReports: row.total_reports,
+        lastReportAt: row.last_report_at,
+      })),
+    });
+  }));
+
   router.get("/", validate({ query: historyQuery }), asyncHandler(async (req, res) => {
-    const offset = req.query.offset;
+    const { offset, reportadoPor } = req.query;
+    const isAdmin = req.access.role === "admin";
     const rows = await repo.list({
-      createdBy: req.access.role === "admin" ? null : req.user.id,
+      createdBy: isAdmin ? reportadoPor ?? null : req.user.id,
       offset,
       limit: pageSize + 1,
     });
@@ -52,8 +118,8 @@ export function createReporteNominaRouter({ authenticate, accessRepo, empleadosS
   }));
 
   router.post("/", validate({ body: reportBody }), asyncHandler(async (req, res) => {
-    const { cedula, cargo, conceptCode, hours, reportDate, notes } = req.body;
-    const employee = await empleadosService.findByCedula(cedula);
+    await assertOpen();
+    const employee = await empleadosService.findByCedula(req.body.cedula);
     if (!employee) {
       throw createHttpError(404, "El empleado ya no aparece en el directorio. Busca y selecciona de nuevo.", "EMPLEADO_NOT_FOUND");
     }
@@ -61,14 +127,27 @@ export function createReporteNominaRouter({ authenticate, accessRepo, empleadosS
       cedula: employee.cedula,
       employee_name: employee.nombre,
       directory_role: employee.cargo ?? "",
-      reported_role: cargo,
-      concept_code: conceptCode,
-      hours,
-      report_date: reportDate,
-      notes: notes || null,
+      ...reportChanges(req.body),
       created_by: req.user.id,
+      reporter_email: req.user.email ?? null,
     });
     res.status(201).json({ data });
+  }));
+
+  // Leaders fix their own reports while the report is open; admins correct any report at any time.
+  router.put("/:id", validate({ params: idParams, body: editBody }), asyncHandler(async (req, res) => {
+    const isAdmin = req.access.role === "admin";
+    const current = await repo.findById(req.params.id);
+    if (!current || (!isAdmin && current.created_by !== req.user.id)) {
+      throw createHttpError(404, "El reporte no existe o no es tuyo.", "REPORTE_NOT_FOUND");
+    }
+    if (!isAdmin) await assertOpen();
+    const data = await repo.update(current.id, {
+      ...reportChanges(req.body),
+      updated_at: now().toISOString(),
+      updated_by: req.user.id,
+    });
+    res.json({ data });
   }));
 
   return router;
