@@ -179,11 +179,11 @@ export const SIESA_HEADERS = Object.freeze([
 ]);
 
 // Export order of the concepts: 103 Sunday, 105 holiday, 108 extras, 113 night surcharge.
-const SIESA_CONCEPTS = [
-  { code: 103, key: "dominicales" },
-  { code: 105, key: "festivos" },
-  { code: 108, key: "extras" },
-  { code: 113, key: "nocturnas" },
+export const SIESA_CONCEPTS = [
+  { code: 103, key: "dominicales", name: "Dominical" },
+  { code: 105, key: "festivos", name: "Festivo" },
+  { code: 108, key: "extras", name: "Horas extras" },
+  { code: 113, key: "nocturnas", name: "Recargo nocturno" },
 ];
 
 const siesaIdentifier = (value) => {

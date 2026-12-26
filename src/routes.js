@@ -35,6 +35,8 @@ import { createMailer } from "./shared/email/mailer.js";
 import { createOvertimeRouter } from "./modules/overtime/overtime.routes.js";
 import { createOvertimeService, parseApprovers } from "./modules/overtime/overtime.service.js";
 import { createOvertimeRepo } from "./modules/overtime/overtime.supabase.js";
+import { createReporteNominaRouter } from "./modules/reporteNomina/reporteNomina.routes.js";
+import { createReporteNominaRepo } from "./modules/reporteNomina/reporteNomina.supabase.js";
 
 /**
  * Builds the API router. `modules` maps a mount path to a ready router, so
@@ -127,6 +129,12 @@ export default createRoutes({
         shiftsRepo: createHorariosRepo(lazyClient),
         profilesRepo: createProfilesRepo(lazyClient),
       }),
+    }),
+    "/reporte-nomina": createReporteNominaRouter({
+      authenticate,
+      accessRepo,
+      empleadosService,
+      repo: createReporteNominaRepo(lazyClient),
     }),
     // Mounted before "/horarios" so the shift router never sees payroll paths.
     // Extra overtime requests: leaders ask, the approvers (OVERTIME_APPROVERS, by e-mail) decide in Autorizaciones.
