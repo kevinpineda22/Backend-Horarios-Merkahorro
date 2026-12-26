@@ -1,0 +1,75 @@
+import { Router } from "express";
+import { z } from "zod";
+import { isValidCedula, normalizeCedula } from "../../shared/cedula.js";
+import { asyncHandler } from "../../shared/http/asyncHandler.js";
+import { loadAccess, requireRole } from "../../shared/http/authorize.js";
+import { createHttpError } from "../../shared/http/HttpError.js";
+import { validate } from "../../shared/http/validate.js";
+import { SIESA_CONCEPTS } from "../horarios/domain/payrollRules.js";
+
+const concepts = SIESA_CONCEPTS.map(({ code, name }) => ({ code, name }));
+const pageSize = 25;
+const searchBody = z.object({ q: z.string().trim().min(2).max(100) });
+const historyQuery = z.object({ offset: z.coerce.number().int().min(0).max(2147483600).default(0) });
+const reportBody = z.object({
+  cedula: z.string().regex(/^\d+$/).refine(isValidCedula, "Cédula inválida"),
+  cargo: z.string().trim().min(1, "Indica el cargo a reportar").max(200),
+  conceptCode: z.number().refine((code) => concepts.some((concept) => concept.code === code), "Concepto inválido"),
+  hours: z.number().finite().positive().max(99999999.99).multipleOf(0.01, "Usa hasta dos decimales"),
+  reportDate: z.string().date("Indica una fecha válida").refine((date) => !date.startsWith("0000"), "Fecha inválida"),
+  notes: z.string().trim().max(1000).optional(),
+}).strict();
+
+export function createReporteNominaRouter({ authenticate, accessRepo, empleadosService, repo }) {
+  const router = Router();
+  router.use(authenticate, loadAccess(accessRepo), requireRole("admin", "planner"));
+
+  // Keep names and cédulas out of URL access logs.
+  router.post("/empleados", validate({ body: searchBody }), asyncHandler(async (req, res) => {
+    const { q } = req.body;
+    const result = await empleadosService.list(req.access, { alcance: "todas", precontractuales: true, q });
+    const matches = [...result.data];
+    const cedulaExacta = /^[\d\s.,-]+$/.test(q) ? normalizeCedula(q) : null;
+    const exact = matches.findIndex((person) => person.cedula === cedulaExacta);
+    if (exact > 0) matches.unshift(...matches.splice(exact, 1));
+    const data = matches.slice(0, 20).map(({ cedula, nombre, cargo, sedeNombre }) => ({ cedula, nombre, cargo, sedeNombre }));
+    res.json({ data, hasMore: matches.length > data.length, precontractualesDisponibles: result.precontractualesDisponibles });
+  }));
+
+  router.get("/", validate({ query: historyQuery }), asyncHandler(async (req, res) => {
+    const offset = req.query.offset;
+    const rows = await repo.list({
+      createdBy: req.access.role === "admin" ? null : req.user.id,
+      offset,
+      limit: pageSize + 1,
+    });
+    res.json({
+      data: rows.slice(0, pageSize),
+      concepts,
+      previousOffset: offset > 0 ? Math.max(0, offset - pageSize) : null,
+      nextOffset: rows.length > pageSize ? offset + pageSize : null,
+    });
+  }));
+
+  router.post("/", validate({ body: reportBody }), asyncHandler(async (req, res) => {
+    const { cedula, cargo, conceptCode, hours, reportDate, notes } = req.body;
+    const employee = await empleadosService.findByCedula(cedula);
+    if (!employee) {
+      throw createHttpError(404, "El empleado ya no aparece en el directorio. Busca y selecciona de nuevo.", "EMPLEADO_NOT_FOUND");
+    }
+    const data = await repo.insert({
+      cedula: employee.cedula,
+      employee_name: employee.nombre,
+      directory_role: employee.cargo ?? "",
+      reported_role: cargo,
+      concept_code: conceptCode,
+      hours,
+      report_date: reportDate,
+      notes: notes || null,
+      created_by: req.user.id,
+    });
+    res.status(201).json({ data });
+  }));
+
+  return router;
+}
