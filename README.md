@@ -62,6 +62,18 @@ See `.env.example`. Copy it to `.env` and fill in real values (never commit it).
 The environment is validated on first use and the server fails fast with a list
 of invalid variables. In `NODE_ENV=test` the Supabase variables get offline defaults.
 
+## Payroll report permissions
+
+`/api/reporte-nomina` uses the portal's `/reporte-nomina` permission for employee
+search, report submission and the caller's own reports; no `sugerido_access`
+row is required. Global history and closing-date administration require both
+`/historial-reporte-nomina` and an active Horarios `admin` role.
+
+Before deploying this authorization change, verify that the shared Supabase
+project prevents regular users from changing their own `profiles.role` or
+`profiles.personal_routes` (see the `profiles_proteger_permisos` trigger in
+the frontend's `004_editor_por_permiso.sql`) and from writing `role_permissions`.
+
 ## How the frontend authenticates
 
 The frontend signs in with Supabase and sends the access token (stored in

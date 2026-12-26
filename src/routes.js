@@ -37,6 +37,7 @@ import { createOvertimeService, parseApprovers } from "./modules/overtime/overti
 import { createOvertimeRepo } from "./modules/overtime/overtime.supabase.js";
 import { createReporteNominaRouter } from "./modules/reporteNomina/reporteNomina.routes.js";
 import { createReporteNominaRepo } from "./modules/reporteNomina/reporteNomina.supabase.js";
+import { createReporteNominaAccessRepo } from "./modules/reporteNomina/reporteNomina.access.js";
 
 /**
  * Builds the API router. `modules` maps a mount path to a ready router, so
@@ -133,6 +134,7 @@ export default createRoutes({
     "/reporte-nomina": createReporteNominaRouter({
       authenticate,
       accessRepo,
+      portalAccessRepo: createReporteNominaAccessRepo(lazyClient),
       empleadosService,
       repo: createReporteNominaRepo(lazyClient),
     }),
