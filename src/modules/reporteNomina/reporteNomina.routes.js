@@ -2,7 +2,6 @@ import { Router } from "express";
 import { z } from "zod";
 import { isValidCedula, normalizeCedula } from "../../shared/cedula.js";
 import { asyncHandler } from "../../shared/http/asyncHandler.js";
-import { loadAccess, requireRole } from "../../shared/http/authorize.js";
 import { createHttpError } from "../../shared/http/HttpError.js";
 import { validate } from "../../shared/http/validate.js";
 import { SIESA_CONCEPTS } from "../horarios/domain/payrollRules.js";
@@ -49,9 +48,20 @@ const closedError = (closesAt) => {
   return error;
 };
 
-export function createReporteNominaRouter({ authenticate, accessRepo, empleadosService, repo, now = () => new Date() }) {
+const forbidden = () => createHttpError(403, "No tienes acceso a esta función del reporte de nómina.", "FORBIDDEN_ROLE");
+const requireReport = (req, _res, next) => next(req.nominaAccess.canReport ? undefined : forbidden());
+const requireAdmin = (req, _res, next) => next(req.nominaAccess.isAdmin ? undefined : forbidden());
+
+export function createReporteNominaRouter({ authenticate, accessRepo, portalAccessRepo, empleadosService, repo, now = () => new Date() }) {
   const router = Router();
-  router.use(authenticate, loadAccess(accessRepo), requireRole("admin", "planner"));
+  router.use(authenticate, asyncHandler(async (req, _res, next) => {
+    const { canReport, canViewHistory } = await portalAccessRepo.findByUserId(req.user.id);
+    const horariosAccess = canViewHistory ? await accessRepo.findByUserId(req.user.id) : null;
+    const isAdmin = horariosAccess?.role === "admin" && !horariosAccess.revoked_at;
+    if (!canReport && !isAdmin) throw forbidden();
+    req.nominaAccess = { canReport, isAdmin };
+    next();
+  }));
 
   async function readCierre() {
     const settings = await repo.getSettings();
@@ -69,9 +79,9 @@ export function createReporteNominaRouter({ authenticate, accessRepo, empleadosS
   }
 
   // Keep names and cédulas out of URL access logs.
-  router.post("/empleados", validate({ body: searchBody }), asyncHandler(async (req, res) => {
+  router.post("/empleados", requireReport, validate({ body: searchBody }), asyncHandler(async (req, res) => {
     const { q } = req.body;
-    const result = await empleadosService.list(req.access, { alcance: "todas", precontractuales: true, q });
+    const result = await empleadosService.searchForPayrollReport(q);
     const matches = [...result.data];
     const cedulaExacta = /^[\d\s.,-]+$/.test(q) ? normalizeCedula(q) : null;
     const exact = matches.findIndex((person) => person.cedula === cedulaExacta);
@@ -84,12 +94,12 @@ export function createReporteNominaRouter({ authenticate, accessRepo, empleadosS
     res.json({ data: await readCierre() });
   }));
 
-  router.put("/cierre", requireRole("admin"), validate({ body: cierreBody }), asyncHandler(async (req, res) => {
+  router.put("/cierre", requireAdmin, validate({ body: cierreBody }), asyncHandler(async (req, res) => {
     await repo.saveSettings({ closesAt: req.body.closesAt, updatedBy: req.user.id });
     res.json({ data: await readCierre() });
   }));
 
-  router.get("/reportadores", requireRole("admin"), asyncHandler(async (_req, res) => {
+  router.get("/reportadores", requireAdmin, asyncHandler(async (_req, res) => {
     const rows = await repo.listReporters();
     res.json({
       data: rows.map((row) => ({
@@ -103,7 +113,7 @@ export function createReporteNominaRouter({ authenticate, accessRepo, empleadosS
 
   router.get("/", validate({ query: historyQuery }), asyncHandler(async (req, res) => {
     const { offset, reportadoPor } = req.query;
-    const isAdmin = req.access.role === "admin";
+    const { isAdmin } = req.nominaAccess;
     const rows = await repo.list({
       createdBy: isAdmin ? reportadoPor ?? null : req.user.id,
       offset,
@@ -117,7 +127,7 @@ export function createReporteNominaRouter({ authenticate, accessRepo, empleadosS
     });
   }));
 
-  router.post("/", validate({ body: reportBody }), asyncHandler(async (req, res) => {
+  router.post("/", requireReport, validate({ body: reportBody }), asyncHandler(async (req, res) => {
     await assertOpen();
     const employee = await empleadosService.findByCedula(req.body.cedula);
     if (!employee) {
@@ -134,9 +144,9 @@ export function createReporteNominaRouter({ authenticate, accessRepo, empleadosS
     res.status(201).json({ data });
   }));
 
-  // Leaders fix their own reports while the report is open; admins correct any report at any time.
+  // Reporters fix their own reports while open; history admins can correct any report at any time.
   router.put("/:id", validate({ params: idParams, body: editBody }), asyncHandler(async (req, res) => {
-    const isAdmin = req.access.role === "admin";
+    const { isAdmin } = req.nominaAccess;
     const current = await repo.findById(req.params.id);
     if (!current || (!isAdmin && current.created_by !== req.user.id)) {
       throw createHttpError(404, "El reporte no existe o no es tuyo.", "REPORTE_NOT_FOUND");

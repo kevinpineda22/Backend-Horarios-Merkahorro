@@ -57,6 +57,14 @@ test("list hides them unless asked, keeps the sede scope and says when the sourc
   }
 });
 
+test("payroll search finds pre-contractual people by formatted cedula without a Horarios role", async () => {
+  const s = setup();
+  const result = await s.searchForPayrollReport("222.222");
+  assert.deepEqual(result.data.map(({ cedula }) => cedula), ["222222"]);
+  assert.equal(result.precontractualesDisponibles, true);
+  assert.deepEqual((await s.searchForPayrollReport("999.999")).data, []);
+});
+
 test("a pre-contractual cashier can be marked 'Programar en caja'; an active one still cannot", async () => {
   const s = setup();
   const out = await s.setInclusion(PLANNER, { id: "u" }, "222222", { incluido: true, motivo: null });

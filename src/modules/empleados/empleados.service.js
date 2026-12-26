@@ -14,6 +14,12 @@ const RETRY_TTL_MS = 60000;
 const unavailable = () =>
   createHttpError(503, "Employee directory is temporarily unavailable", "STAFF_SOURCE_UNAVAILABLE");
 
+function matchQuery(rows, q) {
+  const needle = fold(q);
+  const digits = /^[\d\s.,-]+$/.test(q) ? normalizeCedula(q) : "";
+  return rows.filter((row) => fold(row.nombre).includes(needle) || (digits !== "" && row.cedula.includes(digits)));
+}
+
 /**
  * Employee directory. The MAPPED result (not a per-user view) is cached in memory for
  * `ttlMs`; each caller is filtered afterwards. Concurrent cold requests share one load
@@ -113,13 +119,7 @@ export function createEmpleadosService({
       const needle = fold(cargo);
       data = data.filter((row) => fold(row.cargo).includes(needle));
     }
-    if (q) {
-      const needle = fold(q);
-      const digits = /^[\d\s.,-]+$/.test(q) ? normalizeCedula(q) : "";
-      data = data.filter(
-        (row) => fold(row.nombre).includes(needle) || (digits !== "" && row.cedula.includes(digits)),
-      );
-    }
+    if (q) data = matchQuery(data, q);
     const active = exclusionsRepo ? await exclusionsRepo.listActive() : [];
     const byCedula = new Map(active.map((e) => [e.cedula, e]));
     const nameOf = nameResolver();
@@ -258,5 +258,10 @@ export function createEmpleadosService({
     return rows.find((r) => r.cedula === cedula) ?? preRows.find((r) => r.cedula === cedula) ?? null;
   }
 
-  return { list, setExclusion, setInclusion, setMeatInclusion, findActiveByCedula, findByCedula };
+  async function searchForPayrollReport(q) {
+    const { rows, preRows, preAvailable } = await getDirectory();
+    return { data: matchQuery([...rows, ...preRows], q), precontractualesDisponibles: preAvailable };
+  }
+
+  return { list, searchForPayrollReport, setExclusion, setInclusion, setMeatInclusion, findActiveByCedula, findByCedula };
 }
