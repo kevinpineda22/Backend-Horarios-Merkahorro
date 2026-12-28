@@ -4,21 +4,32 @@ import { isValidCedula, normalizeCedula } from "../../shared/cedula.js";
 import { asyncHandler } from "../../shared/http/asyncHandler.js";
 import { createHttpError } from "../../shared/http/HttpError.js";
 import { validate } from "../../shared/http/validate.js";
-import { SIESA_CONCEPTS } from "../horarios/domain/payrollRules.js";
+import { SIESA_CONCEPTS, SIESA_HEADERS, SIESA_PAYROLL_BRANCH } from "../horarios/domain/payrollRules.js";
 
 const concepts = SIESA_CONCEPTS.map(({ code, name }) => ({ code, name }));
 const pageSize = 25;
+const exportBatchSize = 500;
+const date = z.string().date("Indica una fecha válida").refine((value) => !value.startsWith("0000"), "Fecha inválida");
 const searchBody = z.object({ q: z.string().trim().min(2).max(100) });
-const historyQuery = z.object({
-  offset: z.coerce.number().int().min(0).max(2147483600).default(0),
+const reportFilters = z.object({
   reportadoPor: z.string().uuid().optional(),
+  from: date.optional(),
+  to: date.optional(),
 });
+const validateRange = (query) => query.refine(({ from, to }) => !from || !to || from <= to, {
+  path: ["to"],
+  message: "La fecha Hasta no puede ser anterior a Desde.",
+});
+const historyQuery = validateRange(reportFilters.extend({
+  offset: z.coerce.number().int().min(0).max(2147483600).default(0),
+}));
+const exportQuery = validateRange(reportFilters);
 const idParams = z.object({ id: z.string().uuid() });
 const reportFields = {
   cargo: z.string().trim().min(1, "Indica el cargo a reportar").max(200),
   conceptCode: z.number().refine((code) => concepts.some((concept) => concept.code === code), "Concepto inválido"),
   hours: z.number().finite().positive().max(99999999.99).multipleOf(0.01, "Usa hasta dos decimales"),
-  reportDate: z.string().date("Indica una fecha válida").refine((date) => !date.startsWith("0000"), "Fecha inválida"),
+  reportDate: date,
   notes: z.string().trim().max(1000).optional(),
 };
 export const reportBody = z.object({
@@ -51,6 +62,12 @@ const closedError = (closesAt) => {
 const forbidden = () => createHttpError(403, "No tienes acceso a esta función del reporte de nómina.", "FORBIDDEN_ROLE");
 const requireReport = (req, _res, next) => next(req.nominaAccess.canReport ? undefined : forbidden());
 const requireAdmin = (req, _res, next) => next(req.nominaAccess.isAdmin ? undefined : forbidden());
+
+const scopedFilters = (req) => ({
+  createdBy: req.nominaAccess.isAdmin ? req.query.reportadoPor ?? null : req.user.id,
+  from: req.query.from,
+  to: req.query.to,
+});
 
 export function createReporteNominaRouter({ authenticate, accessRepo, portalAccessRepo, empleadosService, repo, now = () => new Date() }) {
   const router = Router();
@@ -112,10 +129,9 @@ export function createReporteNominaRouter({ authenticate, accessRepo, portalAcce
   }));
 
   router.get("/", validate({ query: historyQuery }), asyncHandler(async (req, res) => {
-    const { offset, reportadoPor } = req.query;
-    const { isAdmin } = req.nominaAccess;
+    const { offset } = req.query;
     const rows = await repo.list({
-      createdBy: isAdmin ? reportadoPor ?? null : req.user.id,
+      ...scopedFilters(req),
       offset,
       limit: pageSize + 1,
     });
@@ -125,6 +141,25 @@ export function createReporteNominaRouter({ authenticate, accessRepo, portalAcce
       previousOffset: offset > 0 ? Math.max(0, offset - pageSize) : null,
       nextOffset: rows.length > pageSize ? offset + pageSize : null,
     });
+  }));
+
+  router.get("/exportar", validate({ query: exportQuery }), asyncHandler(async (req, res) => {
+    const filters = scopedFilters(req);
+    const rows = [];
+    let afterId;
+    for (;;) {
+      const batch = await repo.listExportBatch({ ...filters, afterId, limit: exportBatchSize });
+      for (const report of batch) {
+        rows.push([
+          Number(normalizeCedula(report.cedula)), SIESA_PAYROLL_BRANCH, report.concept_code,
+          "", "", report.report_date.replaceAll("-", ""), Number(report.hours), 0,
+          "", "", "", "", "", "", "", "", "", "", "", report.notes ?? "",
+        ]);
+      }
+      if (batch.length < exportBatchSize) break;
+      afterId = batch.at(-1).id;
+    }
+    res.set("Cache-Control", "no-store").json({ headers: SIESA_HEADERS, rows });
   }));
 
   router.post("/", requireReport, validate({ body: reportBody }), asyncHandler(async (req, res) => {
