@@ -5,12 +5,35 @@ import { createRoutes } from "../src/routes.js";
 import { createAuthenticate } from "../src/shared/http/authSupabase.js";
 import { createReporteNominaAccessRepo } from "../src/modules/reporteNomina/reporteNomina.access.js";
 import { createReporteNominaRouter } from "../src/modules/reporteNomina/reporteNomina.routes.js";
+import { createReporteNominaRepo } from "../src/modules/reporteNomina/reporteNomina.supabase.js";
+import { SIESA_HEADERS } from "../src/modules/horarios/domain/payrollRules.js";
 
 const REPORT = "/reporte-nomina";
 const HISTORY = "/historial-reporte-nomina";
 const reporter = "11111111-1111-4111-8111-111111111111";
 const someoneElse = "22222222-2222-4222-8222-222222222222";
 const reportId = "33333333-3333-4333-8333-333333333333";
+
+test("the history and Excel queries filter inclusive report dates before pagination", async () => {
+  const calls = [];
+  const query = Object.fromEntries(["select", "eq", "gte", "lte", "order", "range", "gt", "limit"].map((method) => [
+    method, (...args) => { calls.push([method, ...args]); return query; },
+  ]));
+  query.data = [];
+  const repo = createReporteNominaRepo({ from: () => query });
+  const filters = { from: "2026-12-15", to: "2026-12-26", createdBy: reporter };
+  await repo.list({ ...filters, offset: 25, limit: 26 });
+  assert.deepEqual(calls.slice(1, 4), [
+    ["eq", "created_by", reporter], ["gte", "report_date", filters.from], ["lte", "report_date", filters.to],
+  ]);
+  assert.deepEqual(calls.at(-1), ["range", 25, 50]);
+  calls.length = 0;
+  await repo.listExportBatch({ ...filters, createdBy: null, afterId: reportId, limit: 500 });
+  assert.deepEqual(calls.slice(1), [
+    ["gte", "report_date", filters.from], ["lte", "report_date", filters.to],
+    ["gt", "id", reportId], ["order", "id", { ascending: true }], ["limit", 500],
+  ]);
+});
 
 test("portal permissions: personal routes override role routes; strings and route objects are accepted", async () => {
   const profiles = {
@@ -47,7 +70,9 @@ test("payroll API: a user with only the module can search, submit and see their 
   const userById = (id) => Object.values(users).find((user) => user.id === id);
   const employee = { cedula: "1234567", nombre: "Persona de prueba", cargo: "Auxiliar", sedeNombre: "Otra sede", restriccionOperativa: "privado" };
   const row = { id: reportId, created_by: someoneElse };
+  const exportRow = { id: reportId, cedula: employee.cedula, concept_code: 108, hours: "2.50", report_date: "2026-12-26", notes: "Apoyo" };
   let listFilter;
+  const exportCalls = [];
   const router = createReporteNominaRouter({
     authenticate: createAuthenticate({ verifyToken: async (token) => users[token] ?? null }),
     portalAccessRepo: { findByUserId: async (id) => userById(id) },
@@ -65,7 +90,11 @@ test("payroll API: a user with only the module can search, submit and see their 
     repo: {
       getSettings: async () => null,
       saveSettings: async () => {},
-      list: async ({ createdBy }) => { listFilter = createdBy; return []; },
+      list: async (filters) => { listFilter = filters; return []; },
+      listExportBatch: async (filters) => {
+        exportCalls.push(filters);
+        return filters.afterId ? [exportRow] : Array.from({ length: filters.limit }, () => exportRow);
+      },
       insert: async (data) => ({ ...data, id: reportId }),
       findById: async () => row,
       listReporters: async () => [],
@@ -89,10 +118,11 @@ test("payroll API: a user with only the module can search, submit and see their 
   const created = await call("reporter", "", "POST", { ...fields, cedula: employee.cedula });
   assert.equal(created.status, 201);
   assert.equal((await created.json()).data.created_by, reporter);
-  const history = await call("reporter", `?reportadoPor=${someoneElse}`);
+  const range = "from=2026-12-15&to=2026-12-26";
+  const history = await call("reporter", `?reportadoPor=${someoneElse}&${range}`);
   assert.equal(history.status, 200);
   assert.ok((await history.json()).concepts.some(({ code }) => code === 108));
-  assert.equal(listFilter, reporter);
+  assert.deepEqual(listFilter, { createdBy: reporter, from: "2026-12-15", to: "2026-12-26", offset: 0, limit: 26 });
   assert.equal((await call("reporter", `/${reportId}`, "PUT", fields)).status, 404);
   assert.equal((await call("reporter", "/cierre", "PUT", { closesAt: null })).status, 403);
   assert.equal((await call("reporter", "/reportadores")).status, 403);
@@ -100,7 +130,25 @@ test("payroll API: a user with only the module can search, submit and see their 
   assert.equal((await call("admin", "/reportadores")).status, 200);
   assert.equal((await call("admin", "/cierre", "PUT", { closesAt: null })).status, 200);
   assert.equal((await call("admin", `?reportadoPor=${someoneElse}`)).status, 200);
-  assert.equal(listFilter, someoneElse);
+  assert.equal(listFilter.createdBy, someoneElse);
+  const personalExport = await call("reporter", `/exportar?reportadoPor=${someoneElse}&${range}`);
+  assert.equal(personalExport.status, 200);
+  assert.equal(personalExport.headers.get("cache-control"), "no-store");
+  const workbook = await personalExport.json();
+  assert.deepEqual(workbook.headers, SIESA_HEADERS);
+  assert.equal(workbook.rows.length, 501);
+  assert.deepEqual(workbook.rows.at(-1), [1234567, "001", 108, "", "", "20261226", 2.5, 0,
+    "", "", "", "", "", "", "", "", "", "", "", "Apoyo"]);
+  assert.equal(exportCalls[0].createdBy, reporter);
+  assert.equal(exportCalls[0].from, "2026-12-15");
+  assert.equal(exportCalls[0].to, "2026-12-26");
+  assert.equal(exportCalls[1].afterId, reportId);
+  const adminExport = await call("admin", `/exportar?${range}`);
+  assert.equal(adminExport.status, 200);
+  assert.equal(exportCalls[2].createdBy, null);
+  assert.equal((await call("admin", "/exportar?from=2026-12-27&to=2026-12-26")).status, 400);
+  assert.equal((await call("admin", "/exportar?from=2026-02-31")).status, 400);
+  assert.equal((await call("revoked", "/exportar")).status, 403);
   assert.equal((await call("admin", "", "POST", { ...fields, cedula: employee.cedula })).status, 403);
 
   for (const token of ["planner", "historyOnly", "revoked"]) {
